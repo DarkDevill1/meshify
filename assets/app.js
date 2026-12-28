@@ -1,9 +1,9 @@
-import * as THREE from '../vendor/three.module.min.js?v=1.2.0';
-import { VERSION } from './version.js?v=1.2.0';
-import { reconstruct, reconstructFromMaps, transformMesh, meshStats } from './reconstruct.js?v=1.2.0';
-import { loadModel, segmentAlpha, estimateDepth, MODELS } from './models.js?v=1.2.0';
-import { parseGLB, parseOBJ, meshFromRaw, clipMesh } from './meshtools.js?v=1.2.0';
-import { exportMesh } from './exporters.js?v=1.2.0';
+import * as THREE from '../vendor/three.module.min.js?v=1.3.0';
+import { VERSION } from './version.js?v=1.3.0';
+import { reconstruct, reconstructFromMaps, transformMesh, meshStats } from './reconstruct.js?v=1.3.0';
+import { loadModel, segmentAlpha, estimateDepth, MODELS, providerOf, hasWebGPU } from './models.js?v=1.3.0';
+import { parseGLB, parseOBJ, meshFromRaw, clipMesh } from './meshtools.js?v=1.3.0';
+import { exportMesh } from './exporters.js?v=1.3.0';
 
 const $ = (id) => document.getElementById(id);
 
@@ -41,6 +41,8 @@ const state = {
   solid: '#c9d4da',
   brightness: 1,
   pipeline: 'builtin',
+  depthModel: 'depthBase',
+  maps: null,
   busy: false,
   models: { mode: 'models', ready: false, loading: false, progress: {}, error: null }
 };
@@ -323,6 +325,7 @@ function setProgress(text) {
 
 /* ----------------------------------------------------------- reconstruction */
 
+const MESH_LIMIT = 640;
 let rebuildTimer = 0;
 
 function scheduleRebuild() {
@@ -332,7 +335,7 @@ function scheduleRebuild() {
 
 function readOptions() {
   return {
-    maxSize: Number($('resolution').value),
+    maxSize: Math.min(Number($('resolution').value), MESH_LIMIT),
     tolerance: Number($('tolerance').value),
     depth: Number($('depth').value) / 100,
     detail: Number($('detail').value) / 100,
@@ -378,12 +381,16 @@ async function rebuild() {
     let result;
 
     if (state.models.mode === 'models' && state.models.ready) {
-      setProgress('Running the models on your device');
-      const segmentation = await loadModel('rmbg');
-      const depthModel = await loadModel('depth');
-      const alpha = await segmentAlpha(segmentation, image, 'rmbg');
-      const depth = await estimateDepth(depthModel, image);
-      result = reconstructFromMaps({ image, alpha, depth, options });
+      const key = image.width + 'x' + image.height + ':' + state.depthModel;
+      if (!state.maps || state.maps.key !== key) {
+        setProgress('Running the models on your device');
+        const segmentation = await loadModel('rmbg');
+        const depthModel = await loadModel(state.depthModel);
+        const alpha = await segmentAlpha(segmentation, image, 'rmbg');
+        const depth = await estimateDepth(depthModel, image);
+        state.maps = { key, alpha, depth };
+      }
+      result = reconstructFromMaps({ image, alpha: state.maps.alpha, depth: state.maps.depth, options });
       state.pipeline = 'models';
     } else {
       result = reconstruct(image, options);
@@ -611,7 +618,7 @@ async function ensureModels() {
   updateModelStatus();
   try {
     await loadModel('rmbg', reportProgress);
-    await loadModel('depth', reportProgress);
+    await loadModel(state.depthModel, reportProgress);
     state.models.ready = true;
     state.models.mode = 'models';
   } catch (error) {
@@ -639,7 +646,8 @@ function updateModelStatus() {
     } else {
       const [kind, value] = entries[entries.length - 1];
       const percent = Math.round((value.loaded / value.total) * 100);
-      status.textContent = 'Downloading ' + (kind === 'rmbg' ? MODELS.rmbg.label : MODELS.depth.label) + ' ' + percent + '%';
+      const label = MODELS[kind] ? MODELS[kind].label : kind;
+      status.textContent = 'Downloading ' + label + ' ' + percent + '%';
     }
     status.className = 'model-status loading';
     return;
@@ -650,7 +658,8 @@ function updateModelStatus() {
     return;
   }
   if (state.models.mode === 'models' && state.models.ready) {
-    status.textContent = 'Running ' + MODELS.rmbg.label + ' and ' + MODELS.depth.label + ' in this tab.';
+    const provider = providerOf('rmbg') === 'webgpu' ? 'WebGPU' : 'CPU (WebAssembly)';
+    status.textContent = 'Running ' + MODELS.rmbg.label + ' and ' + MODELS[state.depthModel].label + ' in this tab on ' + provider + '.';
     status.className = 'model-status ready';
   } else {
     status.textContent = 'Built-in method: background flood fill and a silhouette height field. No download.';
@@ -660,8 +669,16 @@ function updateModelStatus() {
 updateModelStatus();
 paintVersion();
 
+$('depth-model').addEventListener('change', () => {
+  state.depthModel = $('depth-model').value;
+  state.models.ready = false;
+  updateModelStatus();
+  if (state.models.mode === 'models') ensureModels();
+  else if (state.bitmap) rebuild();
+});
+
 $('reset-recon').addEventListener('click', () => {
-  $('resolution').value = 220;
+  $('resolution').value = 320;
   $('tolerance').value = 34;
   $('depth').value = 55;
   $('detail').value = 35;
@@ -697,7 +714,9 @@ $('reset-model').addEventListener('click', () => {
 });
 
 function updateLabels() {
-  $('resolution-value').textContent = $('resolution').value + ' px';
+  const requested = Number($('resolution').value);
+  const grid = Math.min(requested, MESH_LIMIT);
+  $('resolution-value').textContent = requested + ' px' + (grid < requested ? ' · mesh ' + grid : '');
   $('tolerance-value').textContent = $('tolerance').value;
   $('depth-value').textContent = $('depth').value + '%';
   $('detail-value').textContent = $('detail').value + '%';

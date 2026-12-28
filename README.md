@@ -15,13 +15,14 @@ Drop a photo on the page. Two models run in the tab: one cuts the subject out of
 | Model | Job | Licence | Download |
 | --- | --- | --- | --- |
 | [BRIA RMBG-1.4](https://huggingface.co/briaai/RMBG-1.4) | subject mask, 1024 px input | free for non-commercial use; commercial use needs a licence from BRIA | 44 MB |
-| [Depth Anything V2 Small](https://huggingface.co/depth-anything/Distilled-Depth-Anything-V2) | monocular depth, 518 px input | Apache-2.0 | 26 MB |
+| [Depth Anything V2 Base](https://huggingface.co/depth-anything/Distilled-Depth-Anything-V2) | monocular depth, 518 px input | Apache-2.0 | 72 MB |
+| [Depth Anything V2 Small](https://huggingface.co/depth-anything/Distilled-Depth-Anything-V2) | the fast option, same input | Apache-2.0 | 26 MB |
 
-Both are ONNX and run on the CPU through WebAssembly, in this tab: no upload, no key, no server. They are fetched once on the first photo and then cached by the browser. The panel says what is running, and the first load shows the download percentage.
+All three are ONNX and run in this tab: on the GPU through WebGPU when the browser offers it, on the CPU through WebAssembly otherwise, with no upload, no key and no server. They are fetched once on the first photo and then cached by the browser. The panel says what is running, and the first load shows the download percentage.
 
 There is also a **built-in method** with no download at all: a background flood fill and a silhouette height field. It is the fallback if the models cannot load, it works offline, and the panel switches to it and says so.
 
-**Speed, measured in Chrome on a laptop with the CPU build:** segmentation 8.7 s and depth 3.2 s at 1024 and 518, so about 13 s for a photo, plus the one-time download. A phone will be slower.
+**Speed, measured in Chrome on a laptop on the CPU build:** segmentation 8.7 s at 1024 px, depth 15.4 s with Base or 3.2 s with Small at 518 px, so about 24 s a photo with Base. WebGPU is several times faster where it is available. The models run once per photo and the result is cached, so changing a cut or a trim does not run them again.
 
 **Why these two.** RMBG-1.4 is the strongest general background remover that runs at this size in a browser, and Depth Anything V2 Small is the smallest depth model that gives a usable relief. Both are real models, not thresholds.
 

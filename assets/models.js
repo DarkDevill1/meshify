@@ -6,7 +6,7 @@
  * browser; the sizes below are the real download sizes.
  */
 
-import * as ort from '../vendor/ort/ort.wasm.min.mjs?v=1.2.0';
+import * as ort from '../vendor/ort/ort.wasm.min.mjs?v=1.3.0';
 
 export const VERSION = '1.0.0';
 
@@ -19,7 +19,7 @@ export const MODELS = {
     id: 'rmbg-1.4',
     label: 'BRIA RMBG-1.4',
     purpose: 'subject mask',
-    url: 'models/rmbg-1.4-quantized.onnx?v=1.2.0',
+    url: 'models/rmbg-1.4-quantized.onnx?v=1.3.0',
     bytes: 44403226,
     licence: 'BRIA RMBG 1.4 licence, free for non-commercial use',
     inputSize: 1024,
@@ -28,11 +28,23 @@ export const MODELS = {
     sigmoid: false,
     note: 'General background removal, much better on objects than MODNet. Non-commercial licence: commercial use needs a licence from BRIA.'
   },
+  depthBase: {
+    id: 'depth-anything-v2-base',
+    label: 'Depth Anything V2 Base',
+    purpose: 'monocular depth',
+    url: 'models/depth-anything-v2-base-q4f16.onnx?v=1.3.0',
+    bytes: 72484282,
+    licence: 'Apache-2.0',
+    inputSize: 518,
+    mean: [0.485, 0.456, 0.406],
+    std: [0.229, 0.224, 0.225],
+    note: 'Apache-2.0, 72 MB, q4f16 quantised.'
+  },
   depth: {
     id: 'depth-anything-v2-small',
     label: 'Depth Anything V2 Small',
     purpose: 'monocular depth',
-    url: 'models/depth-anything-v2-small.onnx?v=1.2.0',
+    url: 'models/depth-anything-v2-small.onnx?v=1.3.0',
     bytes: 27258801,
     licence: 'Apache-2.0',
     inputSize: 518,
@@ -43,6 +55,15 @@ export const MODELS = {
 };
 
 const sessions = new Map();
+const providers = new Map();
+
+export function providerOf(kind) {
+  return providers.get(kind) || null;
+}
+
+export function hasWebGPU() {
+  return Boolean(navigator.gpu);
+}
 
 /** Fetch a model with progress, then create the session. */
 export async function loadModel(kind, onProgress) {
@@ -70,12 +91,31 @@ export async function loadModel(kind, onProgress) {
     offset += chunk.length;
   }
 
-  const session = await ort.InferenceSession.create(bytes, {
-    executionProviders: ['wasm'],
-    graphOptimizationLevel: 'all'
-  });
+  const created = await createSession(bytes);
+  const session = created.session;
+  const provider = created.provider;
+  providers.set(kind, provider);
   sessions.set(kind, session);
   return session;
+}
+
+async function createSession(bytes) {
+  if (navigator.gpu) {
+    try {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (adapter) {
+        const session = await Promise.race([
+          ort.InferenceSession.create(bytes, { executionProviders: ['webgpu'], graphOptimizationLevel: 'all' }),
+          new Promise((resolve, reject) => setTimeout(() => reject(new Error('webgpu init timeout')), 12000))
+        ]);
+        return { session, provider: 'webgpu' };
+      }
+    } catch (error) {
+      // fall through to wasm
+    }
+  }
+  const session = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
+  return { session, provider: 'wasm' };
 }
 
 export function isLoaded(kind) {

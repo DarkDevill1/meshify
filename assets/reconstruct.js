@@ -581,14 +581,17 @@ export function meshStats(mesh) {
 
   const edges = new Map();
   const indices = mesh.indices;
+  const stride = 2097152;
   let open = 0;
   let nonManifold = 0;
   for (let i = 0; i < indices.length; i += 3) {
-    const triangle = [indices[i], indices[i + 1], indices[i + 2]];
+    const a = indices[i];
+    const b = indices[i + 1];
+    const c = indices[i + 2];
     for (let edge = 0; edge < 3; edge += 1) {
-      const a = triangle[edge];
-      const b = triangle[(edge + 1) % 3];
-      const key = a < b ? a + ':' + b : b + ':' + a;
+      const one = edge === 0 ? a : edge === 1 ? b : c;
+      const two = edge === 0 ? b : edge === 1 ? c : a;
+      const key = one < two ? one * stride + two : two * stride + one;
       const count = (edges.get(key) || 0) + 1;
       edges.set(key, count);
     }

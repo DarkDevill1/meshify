@@ -1,10 +1,29 @@
-import * as THREE from '../vendor/three.module.min.js';
-import { reconstruct, reconstructFromMaps, transformMesh, meshStats } from './reconstruct.js';
-import { loadModel, segmentAlpha, estimateDepth, MODELS } from './models.js';
-import { parseGLB, parseOBJ, meshFromRaw, clipMesh } from './meshtools.js';
-import { exportMesh } from './exporters.js';
+import * as THREE from '../vendor/three.module.min.js?v=1.2.0';
+import { VERSION } from './version.js?v=1.2.0';
+import { reconstruct, reconstructFromMaps, transformMesh, meshStats } from './reconstruct.js?v=1.2.0';
+import { loadModel, segmentAlpha, estimateDepth, MODELS } from './models.js?v=1.2.0';
+import { parseGLB, parseOBJ, meshFromRaw, clipMesh } from './meshtools.js?v=1.2.0';
+import { exportMesh } from './exporters.js?v=1.2.0';
 
 const $ = (id) => document.getElementById(id);
+
+function paintVersion() {
+  const badge = $('version');
+  if (!badge) return;
+  const models = state.models;
+  let suffix = 'built-in';
+  if (models.loading) suffix = 'loading models';
+  else if (models.error) suffix = 'built-in';
+  else if (models.ready && models.mode === 'models') suffix = 'models';
+  badge.textContent = 'v' + VERSION + ' · ' + suffix;
+  badge.title = 'meshify ' + VERSION + ': ' + (suffix === 'models'
+    ? 'BRIA RMBG-1.4 and Depth Anything V2 Small are loaded and running in this tab'
+    : suffix === 'loading models'
+      ? 'downloading the ONNX models'
+      : 'the built-in method is in use, no models loaded');
+  const footer = $('footer-version');
+  if (footer) footer.textContent = 'v' + VERSION;
+}
 
 const state = {
   bitmap: null,
@@ -610,6 +629,7 @@ function reportProgress({ kind, loaded, total }) {
 }
 
 function updateModelStatus() {
+  paintVersion();
   const status = $('model-status');
   if (!status) return;
   if (state.models.loading) {
@@ -638,6 +658,7 @@ function updateModelStatus() {
   }
 }
 updateModelStatus();
+paintVersion();
 
 $('reset-recon').addEventListener('click', () => {
   $('resolution').value = 220;
@@ -741,6 +762,7 @@ document.querySelectorAll('[data-export]').forEach((button) => {
 
 window.meshify = {
   state,
+  version: VERSION,
   loadSample,
   async loadUrl(url, name) {
     const response = await fetch(url, { cache: 'no-store' });

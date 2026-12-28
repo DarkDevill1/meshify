@@ -68,10 +68,18 @@ The browser check loads the samples, orbits with real mouse events, zooms, cuts,
 node samples/make-samples.mjs   # regenerate the sample photos
 ```
 
+## Versioning and cache busting
+
+The version lives in one place, `package.json`. `npm run version` writes it to `assets/version.js` and appends `?v=<version>` to the page's script and stylesheet, to every module import and to the model URLs, so a browser cannot mix a cached bundle with a new page.
+
+The badge in the header reads `v1.2.0 · models` and tells you two things at once: which build you are on, and whether the ONNX models are the ones running. It reads `loading models` while they download and `built-in` when the no-download method is in use. The same version is in the footer.
+
 ## How it is put together
 
 ```
 index.html             the page
+assets/version.js      the version, written by scripts/version.mjs
+scripts/version.mjs    bumps every asset URL from package.json
 assets/reconstruct.js  segmentation, distance transform, height field, shell
 assets/meshtools.js    GLB and OBJ import, plane cut with capping
 assets/exporters.js    OBJ, binary STL, GLB

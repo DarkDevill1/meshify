@@ -32,8 +32,11 @@ const port = Number(option('--port') || 8792);
 const TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.png': 'image/png',
+  '.wasm': 'application/wasm',
+  '.onnx': 'application/octet-stream',
   '.json': 'application/json; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8'
 };
@@ -81,7 +84,13 @@ async function loadSample(session, name) {
 async function main() {
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   const session = await open('http://127.0.0.1:' + port + '/');
-  await sleep(600);
+  for (let i = 0; i < 150; i += 1) {
+    if (await session.evaluate('Boolean(window.meshify)')) break;
+    await sleep(100);
+  }
+  check('the page module starts', await session.evaluate('Boolean(window.meshify)'));
+  await session.evaluate(`document.querySelector('#pipeline-mode button[data-pipeline="builtin"]').click()`);
+  await sleep(150);
 
   const toy = await loadSample(session, 'toy');
   check('the toy sample becomes a mesh', Boolean(toy) && toy.triangles > 1000, toy && { triangles: toy.triangles, vertices: toy.vertices });
@@ -194,6 +203,30 @@ async function main() {
     const shot = await session.screenshot(screenshotPath, { width, height });
     check('screenshot written', fs.existsSync(screenshotPath), shot);
   }
+
+  const modelRun = await session.evaluate(`(async () => {
+    const models = await import('./assets/models.js');
+    const started = performance.now();
+    await models.loadModel('rmbg');
+    await models.loadModel('depth');
+    const loadMs = performance.now() - started;
+    const bitmap = await createImageBitmap(await (await fetch('samples/apple.png')).blob());
+    const canvas = document.createElement('canvas');
+    canvas.width = 200; canvas.height = 200;
+    const context = canvas.getContext('2d');
+    context.drawImage(bitmap, 0, 0, 200, 200);
+    const pixels = context.getImageData(0, 0, 200, 200);
+    const image = { width: 200, height: 200, data: pixels.data };
+    const t1 = performance.now();
+    const alpha = await models.segmentAlpha(await models.loadModel('rmbg'), image, 'rmbg');
+    const t2 = performance.now();
+    const depth = await models.estimateDepth(await models.loadModel('depth'), image);
+    const t3 = performance.now();
+    let covered = 0;
+    for (const value of alpha) if (value > 0.5) covered += 1;
+    return { loadMs: Math.round(loadMs), segMs: Math.round(t2 - t1), depthMs: Math.round(t3 - t2), coverage: covered / alpha.length, depthMean: depth.reduce((a, b) => a + b, 0) / depth.length };
+  })()`);
+  check('both models load and run in the browser', Boolean(modelRun) && modelRun.coverage > 0.15 && modelRun.coverage < 0.6 && modelRun.depthMean > 0, modelRun);
 
   check('no console errors', session.errors.length === 0, session.errors.slice(0, 3));
 

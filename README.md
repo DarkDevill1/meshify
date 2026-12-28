@@ -2,22 +2,35 @@
 
 A photo becomes a real mesh, on your device.
 
-Drop a photo on the page. The subject is separated from the background, its silhouette and shading become a height field, and that becomes a closed mesh with real thickness: a front surface, a back surface and a rim. Then orbit it, scale it to millimetres, rotate it, cut it, colour it, and export OBJ, STL or GLB for a printer or CAD. Nothing is uploaded, there is no server and no key.
+Drop a photo on the page. Two models run in the tab: one cuts the subject out of the background, the other measures depth. Together they become a closed mesh with real thickness: a front surface, a back surface and a rim. Then orbit it, scale it to millimetres, rotate it, cut it, colour it, and export OBJ, STL or GLB for a printer or CAD. Nothing is uploaded, there is no server and no key.
 
 **Open it: [darkdevill1.github.io/meshify](https://darkdevill1.github.io/meshify/)**
 
-![meshify with a reconstructed apple: 64,392 triangles, closed mesh, 100 mm](screenshot.png)
+![meshify reconstructing a real photo of an apple in the browser: 88,848 triangles, closed mesh, 100 mm](screenshot.png)
 
-## What it actually does
+*The screenshot is a real photo of an apple from Wikimedia Commons (CC BY-SA), reconstructed in the tab by the two models.*
 
-It reconstructs what the photo shows. One photo is one viewpoint, so meshify does not invent the sides the camera never saw: the back of the model is a rounded, mirrored shell, not the real back. That is the honest limit of a single image, and phase 2 (below) is where invention lives.
+## What runs on your device
 
-Within that limit it produces a real mesh, not an image wrapped on a plane:
+| Model | Job | Licence | Download |
+| --- | --- | --- | --- |
+| [BRIA RMBG-1.4](https://huggingface.co/briaai/RMBG-1.4) | subject mask, 1024 px input | free for non-commercial use; commercial use needs a licence from BRIA | 44 MB |
+| [Depth Anything V2 Small](https://huggingface.co/depth-anything/Distilled-Depth-Anything-V2) | monocular depth, 518 px input | Apache-2.0 | 26 MB |
 
-- **Segmentation.** The background colour is estimated from the border, flooded inward with a tolerance, the largest blob is kept and its holes are filled. Raise the tolerance when the background is uneven, lower it when part of the subject disappears.
-- **Height field.** A two-pass chamfer distance transform gives the distance from the silhouette edge; that becomes the body of the shape, with a rounded shoulder so the rim does not tear. The high-pass of the photo's luminance adds the surface detail the photo shows.
-- **Shell.** Vertices sit on the pixel corners, so the front surface, the mirrored back surface and the rim wall share them. The result is closed: every edge belongs to exactly two triangles, which the app checks and reports.
-- **Colour.** Per-vertex colour from the photo, so the model keeps its look without a texture file. A solid colour and a brightness control are there when you want a clean print.
+Both are ONNX and run on the CPU through WebAssembly, in this tab: no upload, no key, no server. They are fetched once on the first photo and then cached by the browser. The panel says what is running, and the first load shows the download percentage.
+
+There is also a **built-in method** with no download at all: a background flood fill and a silhouette height field. It is the fallback if the models cannot load, it works offline, and the panel switches to it and says so.
+
+**Speed, measured in Chrome on a laptop with the CPU build:** segmentation 8.7 s and depth 3.2 s at 1024 and 518, so about 13 s for a photo, plus the one-time download. A phone will be slower.
+
+**Why these two.** RMBG-1.4 is the strongest general background remover that runs at this size in a browser, and Depth Anything V2 Small is the smallest depth model that gives a usable relief. Both are real models, not thresholds.
+
+## How the mesh is built
+
+- **Mask.** The alpha matte is thresholded, the largest blob is kept, holes are filled and the edge is smoothed once.
+- **Depth.** The depth map is normalised across the subject with a 2nd and 98th percentile, so one bright pixel cannot flatten the shape, and it is tapered to zero at the silhouette so the rim closes instead of tearing.
+- **Shell.** Vertices sit on the pixel corners, so the front surface, the mirrored back surface and the rim share them. Every edge belongs to exactly two triangles, and the app checks that and reports it.
+- **Colour.** Per-vertex colour from the photo, converted from sRGB to linear so the renderer shows the colours of the photo rather than a washed-out tint.
 
 ## The editor
 
@@ -44,12 +57,12 @@ Completing the sides a photo never showed needs a model that has learned what ob
 
 ```bash
 npm test                      # 42 checks on the engine, node:test, no dependencies
-node scripts/verify-ui.mjs    # 20 checks driving the real page in headless Chrome
+node scripts/verify-ui.mjs    # 22 checks driving the real page in headless Chrome
 ```
 
 The engine tests build their own photos pixel by pixel and assert the geometry, not just that it runs: the mask covers the circle it should, a hole inside the subject is filled, the height field peaks in the middle and is zero at the edge, the shell is watertight, every vertex has a unit normal, cutting keeps it closed, and the exporters round-trip (a GLB exported by the project is parsed back and compared vertex by vertex).
 
-The browser check loads the samples, orbits with real mouse events, zooms, cuts, trims, switches colour, builds all three exports, checks the STL byte count against the triangle count, exports a GLB and opens it again as a mesh, and fails on any console error.
+The browser check loads the samples, orbits with real mouse events, zooms, cuts, trims, switches colour, builds all three exports, checks the STL byte count against the triangle count, exports a GLB and opens it again as a mesh, then loads both ONNX models and runs them on a real image, and fails on any console error.
 
 ```bash
 node samples/make-samples.mjs   # regenerate the sample photos
@@ -73,8 +86,11 @@ test/                  engine tests and their fixtures
 ## Limits, plainly
 
 - One photo, one viewpoint. The back and the hidden sides are plausible, not measured.
-- Detail comes from shading, so it is approximate: a dark feature becomes a dent, not a measured recess.
+- Depth Anything is a relative depth model: it gets the relief of the subject right, not its true millimetres, and the back is still a mirrored shell.
+- RMBG-1.4 is trained on objects and people with a clear subject. A photo where the subject fills the whole frame comes back as "the whole frame": the app tells you when the mask kept more than 80% of the picture.
 - The silhouette is as accurate as the working resolution (120 to 320 px across), which is why the rim can show a fine serration on hard-edged subjects. Raise the resolution for a smoother edge and more triangles.
+- Inference is on the CPU: about 13 s for a photo on a laptop, slower on a phone. The panel stays usable while it runs, and the built-in method covers the case where the models cannot load.
+- RMBG-1.4's licence is non-commercial. If this is used commercially, swap in a model you have licensed, or use the built-in method.
 - Busy or gradient backgrounds confuse the flood fill; one object on a plain background works best.
 - The whole photo is processed in the tab, so a very large image is downscaled to the resolution you choose.
 - Colours are per-vertex, not a texture: good enough for a print, not for a game asset.

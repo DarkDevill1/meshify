@@ -61,6 +61,16 @@
 
   <aside class="panel">
     <section class="group">
+      <div class="group-head"><h3>Models</h3><span class="badge-soft">on device</span></div>
+      <div class="segmented" id="pipeline-mode">
+        <button data-pipeline="models" class="active">Models</button>
+        <button data-pipeline="builtin">Built-in</button>
+      </div>
+      <p class="model-status" id="model-status"></p>
+      <p class="note">BRIA RMBG-1.4 makes the subject mask (free for non-commercial use) and Depth Anything V2 Small measures depth (Apache-2.0). The first load downloads 44 MB and 26 MB once and the browser caches them; inference runs in this tab on your device. The built-in method needs no download and always works.</p>
+    </section>
+
+    <section class="group">
       <div class="group-head"><h3>Reconstruction</h3><button class="ghost small" id="reset-recon">Reset</button></div>
       <label class="control">
         <span class="label">Mesh resolution <b id="resolution-value">220 px</b></span>

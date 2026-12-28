@@ -7,7 +7,7 @@
  * thickness around it. Every step is a plain function over typed arrays.
  */
 
-export const VERSION = '1.0.0';
+export const VERSION = '1.1.0';
 
 /* ---------------------------------------------------------------- images */
 
@@ -673,6 +673,143 @@ export function cropFromTrim(bbox, trim = {}) {
   const y1 = Math.min(bbox.y1, Math.round(bbox.y1 - bottom * bbox.height));
   if (x1 <= x0 || y1 <= y0) return null;
   return { x0, y0, x1, y1 };
+}
+
+
+/**
+ * Turn a model alpha matte into a clean mask: threshold, keep the largest blob,
+ * fill the holes, smooth once.
+ */
+export function maskFromAlpha(alpha, width, height, options = {}) {
+  const threshold = options.threshold === undefined ? 0.5 : options.threshold;
+  const mask = new Uint8Array(width * height);
+  for (let i = 0; i < mask.length; i += 1) mask[i] = alpha[i] >= threshold ? 1 : 0;
+  keepLargestComponent(mask, width, height);
+  fillHoles(mask, width, height);
+  if (options.smooth !== false) smoothMask(mask, width, height, 1);
+  return mask;
+}
+
+function fillHoles(mask, width, height) {
+  const total = width * height;
+  const reachable = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+  const seed = (index) => {
+    if (reachable[index] || mask[index]) return;
+    reachable[index] = 1;
+    queue[tail] = index;
+    tail += 1;
+  };
+  for (let x = 0; x < width; x += 1) {
+    seed(x);
+    seed((height - 1) * width + x);
+  }
+  for (let y = 0; y < height; y += 1) {
+    seed(y * width);
+    seed(y * width + width - 1);
+  }
+  while (head < tail) {
+    const index = queue[head];
+    head += 1;
+    const x = index % width;
+    const y = (index - x) / width;
+    if (x > 0) seed(index - 1);
+    if (x < width - 1) seed(index + 1);
+    if (y > 0) seed(index - width);
+    if (y < height - 1) seed(index + width);
+  }
+  for (let i = 0; i < total; i += 1) {
+    if (!mask[i] && !reachable[i]) mask[i] = 1;
+  }
+}
+
+/**
+ * Height field from a real depth map: the model's relative depth, stretched
+ * across the subject, tapered to zero at the silhouette so the rim closes.
+ */
+export function heightFieldFromDepth({ mask, depth, width, height, bbox, options = {} }) {
+  const values = [];
+  for (let i = 0; i < depth.length; i += 1) {
+    if (mask[i]) values.push(depth[i]);
+  }
+  if (values.length === 0) return new Float32Array(width * height);
+  values.sort((a, b) => a - b);
+  const low = values[Math.floor(values.length * 0.02)];
+  const high = values[Math.floor(values.length * 0.98)];
+  const range = high - low || 1;
+
+  const distance = distanceTransform(mask, width, height);
+  let maxDistance = 0;
+  for (let i = 0; i < distance.length; i += 1) if (distance[i] > maxDistance) maxDistance = distance[i];
+
+  const depthScale = (options.depth === undefined ? 0.55 : options.depth) * Math.min(bbox.width, bbox.height);
+  const detail = options.detail === undefined ? 0.35 : options.detail;
+  const heights = new Float32Array(width * height);
+
+  for (let i = 0; i < heights.length; i += 1) {
+    if (!mask[i]) continue;
+    const normalized = maxDistance > 0 ? distance[i] / maxDistance : 0;
+    const shoulder = smoothStep(0, 0.22, normalized);
+    const raw = (depth[i] - low) / range;
+    const shaped = Math.pow(Math.max(0, Math.min(1, raw)), 1.0);
+    // The model depth sets the shape; the photo's shading adds fine relief.
+    heights[i] = Math.max(0, depthScale * (0.25 + 0.75 * shaped) * shoulder * (1 + detail * 0.15));
+  }
+  const smoothed = boxBlur(heights, width, height, 1);
+  for (let i = 0; i < heights.length; i += 1) heights[i] = mask[i] ? smoothed[i] : 0;
+  return heights;
+}
+
+/** Full pipeline when the models are available: mask and depth in, mesh out. */
+export function reconstructFromMaps({ image, alpha, depth, options = {} }) {
+  const width = image.width;
+  const height = image.height;
+  const mask = maskFromAlpha(alpha, width, height, { threshold: options.alphaThreshold, smooth: options.smoothMask });
+
+  let x0 = width;
+  let y0 = height;
+  let x1 = -1;
+  let y1 = -1;
+  let coverage = 0;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      if (!mask[y * width + x]) continue;
+      coverage += 1;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+  }
+  if (x1 < 0) return { image, mask, maskInfo: { mask, width, height, bbox: null, coverage: 0 }, heights: null, mesh: null, stats: null };
+
+  const bbox = { x0, y0, x1, y1, width: x1 - x0 + 1, height: y1 - y0 + 1 };
+  const heights = heightFieldFromDepth({ mask, depth, width, height, bbox, options });
+
+  const cutFront = options.cutFront === undefined ? 1 : options.cutFront;
+  if (cutFront < 1) {
+    let maxHeight = 0;
+    for (let i = 0; i < heights.length; i += 1) if (heights[i] > maxHeight) maxHeight = heights[i];
+    const limit = maxHeight * cutFront;
+    for (let i = 0; i < heights.length; i += 1) if (heights[i] > limit) heights[i] = limit;
+  }
+
+  const backRatio = options.backRatio === undefined ? 0.45 : options.backRatio;
+  const cutBack = options.cutBack === undefined ? 1 : options.cutBack;
+  const crop = options.crop || cropFromTrim(bbox, options.trim);
+  const mesh = buildMesh({
+    mask,
+    heights,
+    image,
+    width,
+    height,
+    bbox,
+    options: { ...options, crop, backLimit: 1e9 * cutBack }
+  });
+  const maskInfo = { mask, width, height, bbox, coverage: coverage / (width * height) };
+  return { image, mask, maskInfo, heights, mesh, stats: meshStats(mesh) };
 }
 
 /** The whole pipeline: photo in, mesh and statistics out. */

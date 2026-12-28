@@ -1,5 +1,6 @@
 import * as THREE from '../vendor/three.module.min.js';
-import { reconstruct, transformMesh, meshStats } from './reconstruct.js';
+import { reconstruct, reconstructFromMaps, transformMesh, meshStats } from './reconstruct.js';
+import { loadModel, segmentAlpha, estimateDepth, MODELS } from './models.js';
 import { parseGLB, parseOBJ, meshFromRaw, clipMesh } from './meshtools.js';
 import { exportMesh } from './exporters.js';
 
@@ -19,7 +20,10 @@ const state = {
   rotation: { x: -10, y: 25, z: 0 },
   colourMode: 'photo',
   solid: '#c9d4da',
-  brightness: 1
+  brightness: 1,
+  pipeline: 'builtin',
+  busy: false,
+  models: { mode: 'models', ready: false, loading: false, progress: {}, error: null }
 };
 
 /* ------------------------------------------------------------------ scene */
@@ -227,6 +231,7 @@ async function loadFile(file) {
     state.rawMesh = null;
     state.bitmap = bitmap;
     showResult();
+    if (state.models.mode === 'models' && !state.models.ready && !state.models.loading) ensureModels();
     rebuild();
   } catch (error) {
     setProgress('Could not read that image: ' + error.message);
@@ -273,6 +278,7 @@ async function loadSample(name) {
     state.rawMesh = null;
     state.bitmap = bitmap;
     showResult();
+    if (state.models.mode === 'models' && !state.models.ready && !state.models.loading) ensureModels();
     rebuild();
   } catch (error) {
     setProgress('Could not load the sample: ' + error.message);
@@ -338,31 +344,60 @@ function sampleBitmap() {
   return context.getImageData(0, 0, width, height);
 }
 
-function rebuild() {
+async function rebuild() {
   if (state.mode !== 'photo' || !state.bitmap) return;
-  const started = performance.now();
-  const options = readOptions();
-  const image = sampleBitmap();
-  state.image = image;
-  const result = reconstruct(image, options);
-  state.result = result;
-
-  if (!result.mesh) {
-    state.mesh = null;
-    state.stats = null;
-    $('hud-kind').textContent = 'No subject';
-    $('hud-stats').textContent = 'the background fill covered the whole photo, raise the tolerance';
-    $('stats').textContent = '';
-    setProgress('');
+  if (state.busy) {
+    scheduleRebuild();
     return;
   }
+  state.busy = true;
+  const started = performance.now();
+  try {
+    const options = readOptions();
+    const image = sampleBitmap();
+    state.image = image;
+    let result;
 
-  state.info = { coverage: result.maskInfo.coverage };
-  setMesh(result.mesh);
-  state.rebuildMs = performance.now() - started;
-  updateHud();
-  updateStats();
-  setProgress('');
+    if (state.models.mode === 'models' && state.models.ready) {
+      setProgress('Running the models on your device');
+      const segmentation = await loadModel('rmbg');
+      const depthModel = await loadModel('depth');
+      const alpha = await segmentAlpha(segmentation, image, 'rmbg');
+      const depth = await estimateDepth(depthModel, image);
+      result = reconstructFromMaps({ image, alpha, depth, options });
+      state.pipeline = 'models';
+    } else {
+      result = reconstruct(image, options);
+      state.pipeline = 'builtin';
+    }
+
+    state.result = result;
+    if (!result.mesh) {
+      state.mesh = null;
+      state.stats = null;
+      $('hud-kind').textContent = 'No subject';
+      $('hud-stats').textContent = 'nothing was left after the mask, lower the alpha threshold or try another photo';
+      $('stats').textContent = '';
+      return;
+    }
+
+    state.info = { coverage: result.maskInfo.coverage };
+    setMesh(result.mesh);
+    state.rebuildMs = performance.now() - started;
+    updateHud();
+    updateStats();
+  } catch (error) {
+    state.models.error = error.message;
+    state.models.mode = 'builtin';
+    updateModelStatus();
+    setProgress('');
+    state.busy = false;
+    rebuild();
+    return;
+  } finally {
+    state.busy = false;
+    setProgress('');
+  }
 }
 
 function applyMeshCut() {
@@ -400,10 +435,13 @@ function updateGeometry(mesh) {
     meshObject.geometry.dispose();
     meshObject = null;
   }
+  // Vertex colours arrive as sRGB from the photo; the renderer wants linear.
+  const linear = new Float32Array(mesh.colors.length);
+  for (let i = 0; i < mesh.colors.length; i += 1) linear[i] = Math.pow(Math.max(0, mesh.colors[i]), 2.2);
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(mesh.positions, 3));
   geometry.setAttribute('normal', new THREE.BufferAttribute(mesh.normals, 3));
-  geometry.setAttribute('color', new THREE.BufferAttribute(mesh.colors, 3));
+  geometry.setAttribute('color', new THREE.BufferAttribute(linear, 3));
   geometry.setIndex(new THREE.BufferAttribute(mesh.indices, 1));
   geometry.center();
   geometry.computeBoundingSphere();
@@ -422,10 +460,18 @@ const deg = (value) => (value * Math.PI) / 180;
 function updateHud() {
   if (!state.stats) return;
   const stats = state.stats;
-  const kind = state.mode === 'mesh' ? 'imported mesh' : Math.round((state.info.coverage || 0) * 100) + '% subject';
+  const pipeline = state.pipeline === 'models' ? 'models' : 'built-in';
+  const coverage = state.info.coverage || 0;
+  if (state.mode === 'photo' && coverage > 0.8) {
+    $('hud-stats').textContent = 'the mask kept ' + Math.round(coverage * 100) + '% of the frame, so this photo has no clear subject; try one object on a plainer background';
+    $('hud-kind').textContent = 'no clear subject';
+    return;
+  }
+  const kind = state.mode === 'mesh' ? 'imported mesh' : Math.round((state.info.coverage || 0) * 100) + '% subject · ' + pipeline;
   $('hud-kind').textContent = kind;
+  const took = state.rebuildMs >= 1000 ? (state.rebuildMs / 1000).toFixed(1) + ' s' : Math.round(state.rebuildMs) + ' ms';
   $('hud-stats').textContent = formatCount(stats.triangles) + ' triangles · ' + formatCount(stats.vertices) + ' vertices · ' +
-    (stats.watertight ? 'closed mesh' : stats.openEdges + ' open edges') + ' · built in ' + Math.round(state.rebuildMs) + ' ms';
+    (stats.watertight ? 'closed mesh' : stats.openEdges + ' open edges') + ' · ' + took;
 }
 
 function updateStats() {
@@ -527,6 +573,71 @@ function applyColour() {
   requestRender();
 }
 applyColour();
+
+document.querySelectorAll('#pipeline-mode button').forEach((button) => {
+  button.addEventListener('click', () => {
+    const mode = button.dataset.pipeline;
+    document.querySelectorAll('#pipeline-mode button').forEach((other) => other.classList.toggle('active', other === button));
+    state.models.mode = mode;
+    updateModelStatus();
+    if (mode === 'models' && !state.models.ready) ensureModels();
+    else if (state.bitmap) rebuild();
+  });
+});
+
+async function ensureModels() {
+  if (state.models.ready || state.models.loading) return;
+  state.models.loading = true;
+  state.models.error = null;
+  updateModelStatus();
+  try {
+    await loadModel('rmbg', reportProgress);
+    await loadModel('depth', reportProgress);
+    state.models.ready = true;
+    state.models.mode = 'models';
+  } catch (error) {
+    state.models.error = error.message;
+    state.models.mode = 'builtin';
+  }
+  state.models.loading = false;
+  updateModelStatus();
+  if (state.models.ready && state.bitmap) rebuild();
+}
+
+function reportProgress({ kind, loaded, total }) {
+  state.models.progress[kind] = { loaded, total };
+  updateModelStatus();
+}
+
+function updateModelStatus() {
+  const status = $('model-status');
+  if (!status) return;
+  if (state.models.loading) {
+    const entries = Object.entries(state.models.progress);
+    if (entries.length === 0) {
+      status.textContent = 'Starting the download';
+    } else {
+      const [kind, value] = entries[entries.length - 1];
+      const percent = Math.round((value.loaded / value.total) * 100);
+      status.textContent = 'Downloading ' + (kind === 'rmbg' ? MODELS.rmbg.label : MODELS.depth.label) + ' ' + percent + '%';
+    }
+    status.className = 'model-status loading';
+    return;
+  }
+  if (state.models.error) {
+    status.textContent = 'Models unavailable: ' + state.models.error + '. Using the built-in method.';
+    status.className = 'model-status error';
+    return;
+  }
+  if (state.models.mode === 'models' && state.models.ready) {
+    status.textContent = 'Running ' + MODELS.rmbg.label + ' and ' + MODELS.depth.label + ' in this tab.';
+    status.className = 'model-status ready';
+  } else {
+    status.textContent = 'Built-in method: background flood fill and a silhouette height field. No download.';
+    status.className = 'model-status';
+  }
+}
+updateModelStatus();
 
 $('reset-recon').addEventListener('click', () => {
   $('resolution').value = 220;
@@ -631,6 +742,18 @@ document.querySelectorAll('[data-export]').forEach((button) => {
 window.meshify = {
   state,
   loadSample,
+  async loadUrl(url, name) {
+    const response = await fetch(url, { cache: 'no-store' });
+    const blob = await response.blob();
+    const bitmap = await createImageBitmap(blob);
+    state.name = name || 'photo';
+    state.mode = 'photo';
+    state.rawMesh = null;
+    state.bitmap = bitmap;
+    showResult();
+    if (state.models.mode === 'models' && !state.models.ready && !state.models.loading) ensureModels();
+    rebuild();
+  },
   rebuild,
   loadMeshBytes,
   summary() {

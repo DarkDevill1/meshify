@@ -15,18 +15,6 @@ ort.env.wasm.numThreads = 1;
 ort.env.wasm.proxy = false;
 
 export const MODELS = {
-  segmentation: {
-    id: 'modnet',
-    label: 'MODNet',
-    purpose: 'subject mask',
-    url: 'models/modnet.onnx',
-    bytes: 6683107,
-    licence: 'Apache-2.0',
-    inputSize: 512,
-    mean: 0.5,
-    std: 0.5,
-    note: 'Portrait matting model, Apache-2.0, 6.4 MB.'
-  },
   rmbg: {
     id: 'rmbg-1.4',
     label: 'BRIA RMBG-1.4',

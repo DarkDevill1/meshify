@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>meshify - a photo becomes a real mesh, on your device</title>
+<meta name="description" content="Turn a photo into a closed 3D mesh in the browser: orbit it, scale it, rotate it, cut it, colour it, and export OBJ, STL or GLB in millimetres. Nothing is uploaded.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b1014'/%3E%3Cpath d='M16 5l10 6v10l-10 6-10-6V11z' fill='none' stroke='%23f2a65a' stroke-width='2.2'/%3E%3Cpath d='M16 5v22M6 11l20 10M26 11L6 21' stroke='%23f2a65a' stroke-width='1' opacity='.55'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="7" fill="#111a20"></rect>
+      <path d="M16 5l10 6v10l-10 6-10-6V11z" fill="none" stroke="#f2a65a" stroke-width="2.2"></path>
+      <path d="M16 5v22M6 11l20 10M26 11L6 21" stroke="#f2a65a" stroke-width="1" opacity="0.55"></path>
+    </svg>
+    <div>
+      <h1>meshify</h1>
+      <p>A photo becomes a real mesh, on your device.</p>
+    </div>
+  </div>
+  <div class="top-right">
+    <span class="badge" id="version">v1.0.0</span>
+    <a class="ghost-link" href="https://github.com/DarkDevill1/meshify" target="_blank" rel="noopener">GitHub</a>
+  </div>
+</header>
+
+<main class="app">
+  <section class="stage" id="stage">
+    <canvas id="view"></canvas>
+
+    <div class="stage-empty" id="stage-empty">
+      <h2>Drop a photo</h2>
+      <p>One object on a simple background works best. The subject is separated from the background, its silhouette and shading become a height field, and that becomes a closed mesh with real thickness.</p>
+      <div class="row">
+        <button class="primary" id="pick">Choose a photo</button>
+        <button class="secondary" id="pick-mesh">Open a mesh (GLB or OBJ)</button>
+      </div>
+      <div class="row samples">
+        <span>or try a sample:</span>
+        <button class="secondary small" data-sample="toy">Toy</button>
+        <button class="secondary small" data-sample="mug">Mug</button>
+        <button class="secondary small" data-sample="apple">Apple</button>
+      </div>
+      <p class="tiny">Nothing is uploaded. There is no server and no key.</p>
+    </div>
+
+    <div class="hud" id="hud" hidden>
+      <span class="hud-kind" id="hud-kind">Mesh</span>
+      <span class="hud-stats" id="hud-stats"></span>
+    </div>
+    <div class="hint" id="hint" hidden>Drag to orbit, scroll or pinch to zoom, right-drag or two fingers to pan</div>
+    <div class="progress" id="progress" hidden><span id="progress-text">Working</span></div>
+    <div class="drop-overlay" id="drop-overlay" hidden><span>Drop the photo</span></div>
+
+    <input type="file" id="file" accept="image/*" hidden>
+    <input type="file" id="mesh-file" accept=".glb,.obj,model/gltf-binary,text/plain" hidden>
+  </section>
+
+  <aside class="panel">
+    <section class="group">
+      <div class="group-head"><h3>Reconstruction</h3><button class="ghost small" id="reset-recon">Reset</button></div>
+      <label class="control">
+        <span class="label">Mesh resolution <b id="resolution-value">220 px</b></span>
+        <input type="range" id="resolution" min="120" max="320" step="10" value="220">
+      </label>
+      <label class="control">
+        <span class="label">Background tolerance <b id="tolerance-value">34</b></span>
+        <input type="range" id="tolerance" min="0" max="120" step="1" value="34">
+      </label>
+      <label class="control">
+        <span class="label">Depth <b id="depth-value">55%</b></span>
+        <input type="range" id="depth" min="10" max="120" step="1" value="55">
+      </label>
+      <label class="control">
+        <span class="label">Surface detail <b id="detail-value">35%</b></span>
+        <input type="range" id="detail" min="0" max="100" step="1" value="35">
+      </label>
+      <p class="note" id="mesh-note" hidden>You are editing an imported mesh. The reconstruction sliders above apply to photos; use the cut plane and the model controls below.</p>
+      <p class="note">The subject is what the background flood fill cannot reach. Raise the tolerance when the background is uneven, lower it when part of the subject disappears.</p>
+    </section>
+
+    <section class="group">
+      <div class="group-head"><h3>Model</h3><button class="ghost small" id="reset-model">Reset view</button></div>
+      <label class="control">
+        <span class="label">Size <b id="size-value">100 mm</b></span>
+        <input type="range" id="size" min="10" max="300" step="1" value="100">
+      </label>
+      <label class="control">
+        <span class="label">Rotate X <b id="rot-x-value">-10 deg</b></span>
+        <input type="range" id="rot-x" min="-180" max="180" step="1" value="-10">
+      </label>
+      <label class="control">
+        <span class="label">Rotate Y <b id="rot-y-value">25 deg</b></span>
+        <input type="range" id="rot-y" min="-180" max="180" step="1" value="25">
+      </label>
+      <label class="control">
+        <span class="label">Rotate Z <b id="rot-z-value">0 deg</b></span>
+        <input type="range" id="rot-z" min="-180" max="180" step="1" value="0">
+      </label>
+    </section>
+
+    <section class="group">
+      <div class="group-head"><h3>Cut</h3><button class="ghost small" id="reset-cut">Reset</button></div>
+      <div id="photo-cut">
+      <label class="control">
+        <span class="label">Front plane <b id="cut-front-value">100%</b></span>
+        <input type="range" id="cut-front" min="15" max="100" step="1" value="100">
+      </label>
+      <label class="control">
+        <span class="label">Back plane <b id="cut-back-value">100%</b></span>
+        <input type="range" id="cut-back" min="10" max="100" step="1" value="100">
+      </label>
+      <div class="trim-grid">
+        <label class="control"><span class="label">Trim left <b id="trim-left-value">0%</b></span><input type="range" id="trim-left" min="0" max="45" step="1" value="0"></label>
+        <label class="control"><span class="label">Trim right <b id="trim-right-value">0%</b></span><input type="range" id="trim-right" min="0" max="45" step="1" value="0"></label>
+        <label class="control"><span class="label">Trim top <b id="trim-top-value">0%</b></span><input type="range" id="trim-top" min="0" max="45" step="1" value="0"></label>
+        <label class="control"><span class="label">Trim bottom <b id="trim-bottom-value">0%</b></span><input type="range" id="trim-bottom" min="0" max="45" step="1" value="0"></label>
+      </div>
+      </div>
+      <div id="mesh-cut" hidden>
+        <label class="control">
+          <span class="label">Cut plane <b id="mesh-cut-plane-value">100%</b></span>
+          <input type="range" id="mesh-cut-plane" min="5" max="100" step="1" value="100">
+        </label>
+        <label class="control">
+          <span class="label">Keep</span>
+          <select id="mesh-cut-keep">
+            <option value="below">below the plane</option>
+            <option value="above">above the plane</option>
+          </select>
+        </label>
+      </div>
+      <p class="note">Cutting clamps the surface at a plane and trimming crops the silhouette; the mesh stays closed either way, so it still prints. An imported mesh is cut with a plane and the hole is capped.</p>
+    </section>
+
+    <section class="group">
+      <div class="group-head"><h3>Colour</h3></div>
+      <div class="segmented" id="colour-mode">
+        <button data-mode="photo" class="active">Photo colours</button>
+        <button data-mode="solid">Solid</button>
+      </div>
+      <label class="control inline">
+        <span class="label">Colour</span>
+        <input type="color" id="solid-colour" value="#c9d4da">
+      </label>
+      <label class="control">
+        <span class="label">Brightness <b id="brightness-value">100%</b></span>
+        <input type="range" id="brightness" min="40" max="160" step="1" value="100">
+      </label>
+    </section>
+
+    <section class="group">
+      <div class="group-head"><h3>Export</h3></div>
+      <div class="export-grid">
+        <button class="secondary" data-export="obj">OBJ</button>
+        <button class="secondary" data-export="stl">STL</button>
+        <button class="secondary" data-export="glb">GLB</button>
+      </div>
+      <dl class="stats" id="stats"></dl>
+      <p class="note">Files are written in millimetres with the model sitting on the build plate, so a slicer opens them at the right size. STL carries geometry only; OBJ and GLB keep the colours.</p>
+    </section>
+  </aside>
+</main>
+
+<footer>
+  <p>One photo is one viewpoint. meshify reconstructs the shape you can see and gives it a closed back, it does not invent the sides the camera never saw. Everything runs in this tab: no upload, no server, no API key.</p>
+</footer>
+
+<script type="module" src="assets/app.js"></script>
+</body>
+</html>

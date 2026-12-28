@@ -1,0 +1,25 @@
+{
+  "name": "meshify",
+  "version": "1.0.0",
+  "description": "A photo becomes a real 3D mesh in the browser: orbit it, scale it, cut it, colour it, and export OBJ, STL or GLB in millimetres. Nothing is uploaded.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "samples": "node samples/make-samples.mjs"
+  },
+  "keywords": [
+    "3d",
+    "photogrammetry",
+    "mesh",
+    "stl",
+    "glb",
+    "obj",
+    "3d-printing",
+    "webgl",
+    "offline",
+    "no-dependencies"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

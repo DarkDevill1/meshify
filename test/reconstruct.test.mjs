@@ -11,6 +11,11 @@ import {
   transformMesh,
   scaleToSize,
   reconstruct,
+  reconstructFromMaps,
+  cleanMatte,
+  decontaminate,
+  buildTexture,
+  maskFromAlpha,
   luminance
 } from '../assets/reconstruct.js';
 
@@ -21,6 +26,8 @@ import {
   makeTwoBlobs,
   makeToyImage,
   makeImage,
+  makeMixedRimImage,
+  makeSpeckledMatte,
   fillCircle
 } from './fixtures.mjs';
 
@@ -207,4 +214,172 @@ test('a blank photo produces no mesh instead of crashing', () => {
   const result = reconstruct(blank, { maxSize: 40 });
   assert.equal(result.mesh, null);
   assert.equal(result.maskInfo.bbox, null);
+});
+
+/* ------------------------------------------------------------ matte work */
+
+test('the matte cleanup drops speckle and stray islands', () => {
+  const size = 64;
+  const alpha = makeSpeckledMatte(size, 18);
+  const before = alpha.reduce((sum, value) => sum + (value >= 0.5 ? 1 : 0), 0);
+  const cleaned = cleanMatte(alpha, size, size);
+  const after = countMask(cleaned.mask);
+  assert.ok(cleaned.stats.speckle > 0, 'speckle pixels were found: ' + cleaned.stats.speckle);
+  assert.ok(cleaned.stats.islands >= 1, 'the island was counted: ' + cleaned.stats.islands);
+  assert.ok(after < before, 'the mask lost the debris: ' + before + ' -> ' + after);
+  // Nothing outside the disc survives.
+  const cx = size / 2 - 0.5;
+  const cy = size / 2 - 0.5;
+  let outside = 0;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      if (cleaned.mask[y * size + x] && Math.hypot(x - cx, y - cy) > 19.5) outside += 1;
+    }
+  }
+  assert.equal(outside, 0, outside + ' pixels outside the disc survived');
+});
+
+test('the matte cleanup feathers the rim and keeps the body solid', () => {
+  const size = 64;
+  const { alpha } = makeMixedRimImage(size, 20);
+  const cleaned = cleanMatte(alpha, size, size);
+  let soft = 0;
+  let body = 0;
+  for (let i = 0; i < cleaned.alpha.length; i += 1) {
+    if (cleaned.alpha[i] > 0.02 && cleaned.alpha[i] < 0.98) soft += 1;
+    if (cleaned.alpha[i] === 1) body += 1;
+  }
+  assert.ok(soft >= 40, 'the rim has a ramp of soft values: ' + soft);
+  assert.ok(body > 200, 'the body is fully opaque: ' + body);
+});
+
+test('decontamination takes the background back out of the rim', () => {
+  const size = 64;
+  const { image, alpha, radius } = makeMixedRimImage(size, 20);
+  const clean = decontaminate(image, alpha, size, size);
+  const cx = size / 2 - 0.5;
+  const cy = size / 2 - 0.5;
+  let checked = 0;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const d = Math.hypot(x - cx, y - cy);
+      if (d <= radius - 1 || d > radius) continue;
+      const i = (y * size + x) * 3;
+      const red = clean[i];
+      const green = clean[i + 1];
+      const blue = clean[i + 2];
+      // The photo says (232, 162, 156) there; the subject is (214, 74, 58).
+      assert.ok(Math.abs(red - 214) < 26, 'rim red ' + red.toFixed(0));
+      assert.ok(Math.abs(green - 74) < 26, 'rim green ' + green.toFixed(0));
+      assert.ok(Math.abs(blue - 58) < 26, 'rim blue ' + blue.toFixed(0));
+      checked += 1;
+    }
+  }
+  assert.ok(checked > 80, 'checked ' + checked + ' rim pixels');
+});
+
+test('the texture carries the subject past the silhouette, not the background', () => {
+  const size = 64;
+  const { image, alpha, radius } = makeMixedRimImage(size, 20);
+  const texture = buildTexture(image, alpha, size, size);
+  assert.equal(texture.width, size);
+  assert.equal(texture.data.length, size * size * 4);
+  const cx = size / 2 - 0.5;
+  const cy = size / 2 - 0.5;
+  // Just outside the silhouette the texture has to be subject colour, because a
+  // sample at the edge lands there and a white value would show as a halo.
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const d = Math.hypot(x - cx, y - cy);
+      if (d < radius + 1 || d > radius + 3) continue;
+      const p = (y * size + x) * 4;
+      assert.ok(texture.data[p] > 150 && texture.data[p + 1] < 140, 'outside pixel is still background: ' + [texture.data[p], texture.data[p + 1], texture.data[p + 2]]);
+      assert.equal(texture.data[p + 3], 0, 'outside alpha should be clear');
+    }
+  }
+});
+
+test('the mask from a matte is the cleaned one', () => {
+  const size = 64;
+  const alpha = makeSpeckledMatte(size, 18);
+  const mask = maskFromAlpha(alpha, size, size);
+  assert.equal(countMask(mask), countMask(cleanMatte(alpha, size, size).mask));
+});
+
+test('the mesh carries texture coordinates that point into the photo', () => {
+  const image = makeCircleImage(40, 12);
+  const result = reconstruct(image, { maxSize: 40, detail: 0 });
+  const mesh = result.mesh;
+  assert.ok(mesh.uvs, 'the mesh has uvs');
+  assert.equal(mesh.uvs.length, (mesh.positions.length / 3) * 2);
+  assert.ok(mesh.texture, 'the mesh carries a texture');
+  assert.equal(mesh.texture.width, result.image.width);
+  for (let i = 0; i < mesh.uvs.length; i += 2) {
+    assert.ok(mesh.uvs[i] >= 0 && mesh.uvs[i] <= 1, 'u ' + mesh.uvs[i]);
+    assert.ok(mesh.uvs[i + 1] >= 0 && mesh.uvs[i + 1] <= 1, 'v ' + mesh.uvs[i + 1]);
+  }
+  // The left edge of the silhouette maps to the left of the picture.
+  let leftmost = Infinity;
+  let uAtLeft = 0;
+  for (let i = 0; i < mesh.positions.length; i += 3) {
+    if (mesh.positions[i] < leftmost) {
+      leftmost = mesh.positions[i];
+      uAtLeft = mesh.uvs[(i / 3) * 2];
+    }
+  }
+  const bbox = result.maskInfo.bbox;
+  const expected = bbox.x0 / result.image.width;
+  assert.ok(Math.abs(uAtLeft - expected) < 0.08, 'left rim u ' + uAtLeft.toFixed(3) + ' should be near ' + expected.toFixed(3));
+});
+
+test('a model matte and depth make a textured closed mesh', () => {
+  const size = 64;
+  const { image, alpha } = makeMixedRimImage(size, 20);
+  const depth = new Float32Array(size * size);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      depth[y * size + x] = 1 - Math.hypot(x - size / 2, y - size / 2) / size;
+    }
+  }
+  const result = reconstructFromMaps({ image, alpha, depth, options: {} });
+  assert.ok(result.mesh, 'a mesh came out');
+  assert.equal(result.stats.watertight, true, 'open edges: ' + result.stats.openEdges);
+  assert.ok(result.mesh.uvs && result.mesh.texture);
+  assert.ok(result.maskInfo.cleanup, 'the cleanup numbers are reported');
+  // The rim of the shell is thinner than the body: the height field follows the
+  // soft matte down to zero at the silhouette.
+  let rimMax = 0;
+  let bodyMax = 0;
+  const cx = size / 2 - 0.5;
+  const cy = size / 2 - 0.5;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const h = result.heights[y * size + x];
+      const d = Math.hypot(x - cx, y - cy);
+      if (d > 18) rimMax = Math.max(rimMax, h);
+      if (d < 8) bodyMax = Math.max(bodyMax, h);
+    }
+  }
+  assert.ok(rimMax < bodyMax * 0.6, 'rim ' + rimMax.toFixed(2) + ' vs body ' + bodyMax.toFixed(2));
+});
+
+test('the texture keeps the working size while the mesh grid stays capped', () => {
+  const size = 500;
+  const image = makeCircleImage(size, 200);
+  const alpha = new Float32Array(size * size);
+  const depth = new Float32Array(size * size);
+  const cx = size / 2 - 0.5;
+  const cy = size / 2 - 0.5;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const d = Math.hypot(x - cx, y - cy);
+      alpha[y * size + x] = d <= 200 ? 1 : 0;
+      depth[y * size + x] = Math.max(0, 1 - d / size);
+    }
+  }
+  const result = reconstructFromMaps({ image, alpha, depth, options: { gridSize: 200 } });
+  assert.equal(result.texture.width, size, 'the texture is the photo at its working size');
+  assert.equal(result.maskInfo.width, 200, 'the mesh grid is the capped one');
+  assert.ok(result.mesh.uvs.length === (result.mesh.positions.length / 3) * 2);
+  assert.equal(result.stats.watertight, true);
 });

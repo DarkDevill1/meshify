@@ -1,9 +1,9 @@
-import * as THREE from '../vendor/three.module.min.js?v=1.3.0';
-import { VERSION } from './version.js?v=1.3.0';
-import { reconstruct, reconstructFromMaps, transformMesh, meshStats } from './reconstruct.js?v=1.3.0';
-import { loadModel, segmentAlpha, estimateDepth, MODELS, providerOf, hasWebGPU } from './models.js?v=1.3.0';
-import { parseGLB, parseOBJ, meshFromRaw, clipMesh } from './meshtools.js?v=1.3.0';
-import { exportMesh } from './exporters.js?v=1.3.0';
+import * as THREE from '../vendor/three.module.min.js?v=1.4.0';
+import { VERSION } from './version.js?v=1.4.0';
+import { reconstruct, reconstructFromMaps, transformMesh, meshStats } from './reconstruct.js?v=1.4.0';
+import { loadModel, segmentAlpha, estimateDepth, MODELS, providerOf, hasWebGPU } from './models.js?v=1.4.0';
+import { parseGLB, parseOBJ, meshFromRaw, clipMesh } from './meshtools.js?v=1.4.0';
+import { exportMesh } from './exporters.js?v=1.4.0';
 
 const $ = (id) => document.getElementById(id);
 
@@ -84,6 +84,10 @@ grid.position.y = -0.52;
 scene.add(grid);
 
 const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.62, metalness: 0.05, side: THREE.FrontSide });
+// The photo itself, on the mesh, through texture coordinates taken from the
+// picture. Vertex colours stay for imported meshes, which have no photo.
+const photoMaterial = new THREE.MeshStandardMaterial({ map: null, roughness: 0.62, metalness: 0.05, side: THREE.FrontSide });
+let textureObject = null;
 let meshObject = null;
 
 const view = { theta: 0.85, phi: 1.2, radius: 2.7, target: new THREE.Vector3(0, 0, 0) };
@@ -335,7 +339,10 @@ function scheduleRebuild() {
 
 function readOptions() {
   return {
-    maxSize: Math.min(Number($('resolution').value), MESH_LIMIT),
+    // The working photo keeps the resolution asked for; only the mesh grid is
+    // capped, so the texture stays sharp while the triangle count stays sane.
+    maxSize: Number($('resolution').value),
+    gridSize: MESH_LIMIT,
     tolerance: Number($('tolerance').value),
     depth: Number($('depth').value) / 100,
     detail: Number($('detail').value) / 100,
@@ -382,6 +389,7 @@ async function rebuild() {
 
     if (state.models.mode === 'models' && state.models.ready) {
       const key = image.width + 'x' + image.height + ':' + state.depthModel;
+      // The models cache per working size, so a slider move re-runs them.
       if (!state.maps || state.maps.key !== key) {
         setProgress('Running the models on your device');
         const segmentation = await loadModel('rmbg');
@@ -393,7 +401,9 @@ async function rebuild() {
       result = reconstructFromMaps({ image, alpha: state.maps.alpha, depth: state.maps.depth, options });
       state.pipeline = 'models';
     } else {
-      result = reconstruct(image, options);
+      // The built-in method is the fallback for weak devices; it stays on the
+      // smaller grid.
+      result = reconstruct(image, { ...options, maxSize: Math.min(options.maxSize, MESH_LIMIT) });
       state.pipeline = 'builtin';
     }
 
@@ -468,13 +478,32 @@ function updateGeometry(mesh) {
   geometry.setAttribute('position', new THREE.BufferAttribute(mesh.positions, 3));
   geometry.setAttribute('normal', new THREE.BufferAttribute(mesh.normals, 3));
   geometry.setAttribute('color', new THREE.BufferAttribute(linear, 3));
+  if (mesh.texture && mesh.uvs) {
+    if (!textureObject || textureObject.userData.source !== mesh.texture) {
+      if (textureObject) textureObject.dispose();
+      const data = new Uint8Array(mesh.texture.data.buffer, mesh.texture.data.byteOffset, mesh.texture.data.byteLength);
+      textureObject = new THREE.DataTexture(data, mesh.texture.width, mesh.texture.height, THREE.RGBAFormat);
+      // The texture's first row is the top of the photo, so v runs down from 0.
+      textureObject.flipY = false;
+      textureObject.colorSpace = THREE.SRGBColorSpace;
+      textureObject.minFilter = THREE.LinearMipmapLinearFilter;
+      textureObject.magFilter = THREE.LinearFilter;
+      textureObject.generateMipmaps = true;
+      textureObject.anisotropy = 4;
+      textureObject.userData.source = mesh.texture;
+      textureObject.needsUpdate = true;
+    }
+    geometry.setAttribute('uv', new THREE.BufferAttribute(mesh.uvs, 2));
+    photoMaterial.map = textureObject;
+    photoMaterial.needsUpdate = true;
+  }
   geometry.setIndex(new THREE.BufferAttribute(mesh.indices, 1));
   geometry.center();
   geometry.computeBoundingSphere();
 
   const radius = geometry.boundingSphere ? geometry.boundingSphere.radius : 1;
   group.scale.setScalar(1 / (radius * 2));
-  meshObject = new THREE.Mesh(geometry, material);
+  meshObject = new THREE.Mesh(geometry, materialFor(mesh));
   group.add(meshObject);
 
   group.rotation.set(deg(state.rotation.x), deg(state.rotation.y), deg(state.rotation.z));
@@ -586,16 +615,27 @@ $('solid-colour').addEventListener('input', () => {
   applyColour();
 });
 
-function applyColour() {
+/** Which material the current mesh and colour mode call for. */
+function materialFor(mesh) {
   const brightness = state.brightness;
   if (state.colourMode === 'solid') {
     material.vertexColors = false;
     material.color.set(state.solid).multiplyScalar(brightness);
-  } else {
-    material.vertexColors = true;
-    material.color.setRGB(brightness, brightness, brightness);
+    material.needsUpdate = true;
+    return material;
   }
+  if (mesh && mesh.texture && mesh.uvs && photoMaterial.map) {
+    photoMaterial.color.setRGB(brightness, brightness, brightness);
+    return photoMaterial;
+  }
+  material.vertexColors = true;
+  material.color.setRGB(brightness, brightness, brightness);
   material.needsUpdate = true;
+  return material;
+}
+
+function applyColour() {
+  if (meshObject) meshObject.material = materialFor(state.mesh);
   requestRender();
 }
 applyColour();
@@ -760,10 +800,26 @@ function buildExportMesh() {
   });
 }
 
+/** The mesh's texture as PNG bytes, for the GLB that carries it inside itself. */
+function texturePngBytes(texture) {
+  if (!texture) return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = texture.width;
+  canvas.height = texture.height;
+  const context = canvas.getContext('2d');
+  context.putImageData(new ImageData(new Uint8ClampedArray(texture.data), texture.width, texture.height), 0, 0);
+  const url = canvas.toDataURL('image/png');
+  const binary = atob(url.slice(url.indexOf(',') + 1));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
 function exportFile(format) {
   const mesh = buildExportMesh();
   if (!mesh) return;
-  const out = exportMesh(mesh, format, { name: state.name || 'meshify' });
+  const texturePng = format === 'glb' ? texturePngBytes(mesh.texture) : null;
+  const out = exportMesh(mesh, format, { name: state.name || 'meshify', texturePng });
   const blob = new Blob([out.data], { type: out.mime });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -781,6 +837,14 @@ document.querySelectorAll('[data-export]').forEach((button) => {
 
 window.meshify = {
   state,
+  view,
+  look(theta, phi, radius) {
+    view.theta = theta;
+    view.phi = phi;
+    if (radius) view.radius = radius;
+    updateCamera();
+    requestRender();
+  },
   version: VERSION,
   loadSample,
   async loadUrl(url, name) {
@@ -812,6 +876,9 @@ window.meshify = {
       rebuildMs: Math.round(state.rebuildMs),
       sizeMM: state.sizeMM,
       colourMode: state.colourMode,
+      textured: Boolean(state.mesh && state.mesh.texture && state.mesh.uvs),
+      textureSize: state.mesh && state.mesh.texture ? state.mesh.texture.width + 'x' + state.mesh.texture.height : null,
+      cleanup: state.result && state.result.maskInfo && state.result.maskInfo.cleanup ? state.result.maskInfo.cleanup : null,
       camera: camera.position.toArray().map((value) => Math.round(value * 1000) / 1000),
       theta: Math.round(view.theta * 1000) / 1000,
       radius: Math.round(view.radius * 1000) / 1000
@@ -820,7 +887,8 @@ window.meshify = {
   exportBytes(format) {
     const mesh = buildExportMesh();
     if (!mesh) return null;
-    const out = exportMesh(mesh, format, { name: state.name });
+    const texturePng = format === 'glb' ? texturePngBytes(mesh.texture) : null;
+    const out = exportMesh(mesh, format, { name: state.name, texturePng });
     if (typeof out.data === 'string') return { format, length: out.data.length, head: out.data.slice(0, 40), data: out.data };
     const bytes = new Uint8Array(out.data);
     return {

@@ -203,13 +203,11 @@ export function estimateBackground(source) {
   });
 }
 
-function keepLargestComponent(mask, width, height) {
+export function labelComponents(mask, width, height) {
   const labels = new Int32Array(mask.length).fill(-1);
   const queue = new Int32Array(mask.length);
-  let best = -1;
-  let bestSize = 0;
-  let label = 0;
   const sizes = [];
+  let label = 0;
 
   for (let start = 0; start < mask.length; start += 1) {
     if (!mask[start] || labels[start] !== -1) continue;
@@ -234,13 +232,22 @@ function keepLargestComponent(mask, width, height) {
       }
     }
     sizes.push(size);
-    if (size > bestSize) {
-      bestSize = size;
-      best = label;
-    }
     label += 1;
   }
 
+  return { labels, sizes };
+}
+
+function keepLargestComponent(mask, width, height) {
+  const { labels, sizes } = labelComponents(mask, width, height);
+  let best = -1;
+  let bestSize = 0;
+  for (let label = 0; label < sizes.length; label += 1) {
+    if (sizes[label] > bestSize) {
+      bestSize = sizes[label];
+      best = label;
+    }
+  }
   if (best === -1) return;
   for (let i = 0; i < mask.length; i += 1) {
     if (mask[i] && labels[i] !== best) mask[i] = 0;
@@ -266,6 +273,255 @@ function smoothMask(mask, width, height, radius) {
       mask[y * width + x] = inside * 2 >= count ? 1 : 0;
     }
   }
+}
+
+/* -------------------------------------------------------- matte cleanup */
+
+/** Separable box blur of one channel of an interleaved float array. */
+export function blurChannel(source, width, height, radius, channels = 1, channel = 0) {
+  const horizontal = new Float32Array(width * height);
+  const window = radius * 2 + 1;
+  for (let y = 0; y < height; y += 1) {
+    const row = y * width;
+    let sum = 0;
+    for (let x = -radius; x <= radius; x += 1) {
+      sum += source[(row + Math.min(width - 1, Math.max(0, x))) * channels + channel];
+    }
+    for (let x = 0; x < width; x += 1) {
+      horizontal[row + x] = sum / window;
+      sum += source[(row + Math.min(width - 1, x + radius + 1)) * channels + channel] -
+        source[(row + Math.max(0, x - radius)) * channels + channel];
+    }
+  }
+  const out = new Float32Array(width * height);
+  for (let x = 0; x < width; x += 1) {
+    let sum = 0;
+    for (let y = -radius; y <= radius; y += 1) {
+      sum += horizontal[Math.min(height - 1, Math.max(0, y)) * width + x];
+    }
+    for (let y = 0; y < height; y += 1) {
+      out[y * width + x] = sum / window;
+      sum += horizontal[Math.min(height - 1, y + radius + 1) * width + x] -
+        horizontal[Math.max(0, y - radius) * width + x];
+    }
+  }
+  return out;
+}
+
+/** Box-average a single channel map down to a smaller size. */
+export function downsampleMap(values, width, height, targetWidth, targetHeight) {
+  const out = new Float32Array(targetWidth * targetHeight);
+  const scaleX = width / targetWidth;
+  const scaleY = height / targetHeight;
+  for (let y = 0; y < targetHeight; y += 1) {
+    const y0 = Math.floor(y * scaleY);
+    const y1 = Math.min(height, Math.max(y0 + 1, Math.ceil((y + 1) * scaleY)));
+    for (let x = 0; x < targetWidth; x += 1) {
+      const x0 = Math.floor(x * scaleX);
+      const x1 = Math.min(width, Math.max(x0 + 1, Math.ceil((x + 1) * scaleX)));
+      let sum = 0;
+      let count = 0;
+      for (let sy = y0; sy < y1; sy += 1) {
+        for (let sx = x0; sx < x1; sx += 1) {
+          sum += values[sy * width + sx];
+          count += 1;
+        }
+      }
+      out[y * targetWidth + x] = count ? sum / count : 0;
+    }
+  }
+  return out;
+}
+
+/** Grow a binary mask by a radius. */
+function dilate(mask, width, height, radius) {
+  const outside = new Uint8Array(mask.length);
+  for (let i = 0; i < mask.length; i += 1) outside[i] = mask[i] ? 0 : 1;
+  const distance = distanceTransform(outside, width, height);
+  const out = new Uint8Array(mask.length);
+  for (let i = 0; i < mask.length; i += 1) out[i] = mask[i] || distance[i] <= radius ? 1 : 0;
+  return out;
+}
+
+/** Shrink a binary mask by a radius. */
+function erode(mask, width, height, radius) {
+  const distance = distanceTransform(mask, width, height);
+  const out = new Uint8Array(mask.length);
+  for (let i = 0; i < mask.length; i += 1) out[i] = mask[i] && distance[i] > radius ? 1 : 0;
+  return out;
+}
+
+/**
+ * Turn a model alpha matte into a usable one. A raw matte comes with speckle in
+ * the background, islands of background inside the subject, pinholes and a rim
+ * that is soft in some places and a hard step in others. This opens the mask to
+ * drop the speckle, keeps only components that are big enough to be part of the
+ * subject, closes pinholes, and feathers the rim, so the silhouette is one
+ * clean curve instead of a torn edge.
+ *
+ * The result stays soft: 1 in the body of the subject, falling to 0 across the
+ * feathered rim. Both the geometry and the texture read from it, which is what
+ * keeps background colour out of the edge.
+ */
+export function cleanMatte(alpha, width, height, options = {}) {
+  const threshold = options.threshold === undefined ? 0.5 : options.threshold;
+  const size = width * height;
+  const source = alpha instanceof Float32Array ? alpha : Float32Array.from(alpha);
+
+  const core = new Uint8Array(size);
+  let covered = 0;
+  for (let i = 0; i < size; i += 1) {
+    const on = source[i] >= threshold ? 1 : 0;
+    core[i] = on;
+    covered += on;
+  }
+  const stats = { speckle: 0, islands: 0, coverage: covered / size, largest: 0 };
+  if (!covered) return { alpha: new Float32Array(size), mask: core, stats };
+
+  // Open: an erosion followed by a dilation. Single pixels and one pixel spurs
+  // go, the outline stays where it was.
+  const openRadius = options.openRadius === undefined ? 1 : options.openRadius;
+  const opened = openRadius > 0
+    ? dilate(erode(core, width, height, openRadius), width, height, openRadius)
+    : core;
+  for (let i = 0; i < size; i += 1) if (core[i] && !opened[i]) stats.speckle += 1;
+
+  // Keep the components that matter: the largest one, plus any other that is a
+  // real part of the subject rather than debris.
+  const { labels, sizes } = labelComponents(opened, width, height);
+  let largest = 0;
+  for (const value of sizes) if (value > largest) largest = value;
+  stats.largest = largest / size;
+  const share = options.minIsland === undefined ? 0.02 : options.minIsland;
+  const floor = Math.max(options.minArea === undefined ? 24 : options.minArea, largest * share);
+  const kept = new Uint8Array(size);
+  for (let i = 0; i < size; i += 1) {
+    if (!opened[i]) continue;
+    const label = labels[i];
+    if (label >= 0 && sizes[label] >= floor) kept[i] = 1;
+  }
+  for (let label = 0; label < sizes.length; label += 1) {
+    if (sizes[label] < floor) stats.islands += 1;
+  }
+
+  // Close, then fill: pinholes inside the subject belong to the subject.
+  const closed = erode(dilate(kept, width, height, 1), width, height, 1);
+  const filled = new Uint8Array(closed);
+  fillHoles(filled, width, height);
+
+  // Soft rim: the matte's own alpha inside the shape, zero outside, blurred so
+  // the edge is a ramp rather than a step. The body is forced back to 1 so the
+  // texture is not washed out where the subject is solid.
+  const soft = new Float32Array(size);
+  for (let i = 0; i < size; i += 1) {
+    if (!filled[i]) continue;
+    soft[i] = Math.max(threshold, Math.min(1, source[i]));
+  }
+  const feathered = boxBlur(soft, width, height, options.feather === undefined ? 1 : options.feather);
+  const body = erode(filled, width, height, options.feather === undefined ? 2 : Math.max(1, options.feather + 1));
+  const out = new Float32Array(size);
+  for (let i = 0; i < size; i += 1) {
+    out[i] = body[i] ? 1 : Math.max(0, Math.min(1, feathered[i]));
+  }
+
+  const mask = new Uint8Array(size);
+  for (let i = 0; i < size; i += 1) mask[i] = out[i] >= threshold ? 1 : 0;
+  stats.coverage = 0;
+  for (let i = 0; i < size; i += 1) stats.coverage += mask[i];
+  stats.coverage /= size;
+  return { alpha: out, mask, stats };
+}
+
+/**
+ * Take the background out of the colours at the rim. A pixel on the edge is a
+ * mix of subject and background, so its colour carries the background with it;
+ * painted on a mesh that mix shows up as a pale halo around the whole outline.
+ * Estimating the background next to each pixel and subtracting its share gives
+ * the colour the subject actually has there.
+ */
+export function decontaminate(image, alpha, width, height, options = {}) {
+  const size = width * height;
+  const data = image.data;
+  const radius = options.radius === undefined ? Math.max(3, Math.round(Math.min(width, height) / 70)) : options.radius;
+
+  // Background estimate: a weighted average of the nearby pixels the matte says
+  // are background. Normalised convolution, so it works right up to the rim.
+  const weighted = new Float32Array(size * 3);
+  const weight = new Float32Array(size);
+  for (let i = 0, p = 0; i < size; i += 1, p += 4) {
+    const w = Math.max(0, 1 - alpha[i] * 1.6);
+    weight[i] = w;
+    weighted[i * 3] = data[p] * w;
+    weighted[i * 3 + 1] = data[p + 1] * w;
+    weighted[i * 3 + 2] = data[p + 2] * w;
+  }
+  const weightBlur = blurChannel(weight, width, height, radius);
+  const background = [
+    blurChannel(weighted, width, height, radius, 3, 0),
+    blurChannel(weighted, width, height, radius, 3, 1),
+    blurChannel(weighted, width, height, radius, 3, 2)
+  ];
+
+  const out = new Float32Array(size * 3);
+  for (let i = 0, p = 0; i < size; i += 1, p += 4) {
+    const a = alpha[i];
+    const w = weightBlur[i];
+    const known = w > 0.02;
+    for (let channel = 0; channel < 3; channel += 1) {
+      const colour = data[p + channel];
+      const back = known ? background[channel][i] / w : colour;
+      let value = colour;
+      if (a > 0.02 && a < 0.995) {
+        // Un-mix: colour = alpha * subject + (1 - alpha) * background.
+        value = (colour - (1 - a) * back) / a;
+      }
+      out[i * 3 + channel] = value < 0 ? 0 : value > 255 ? 255 : value;
+    }
+  }
+  return out;
+}
+
+/**
+ * The texture the mesh is painted with: the photo's colours with the background
+ * taken out of the rim, and the subject's own colour pushed outwards past the
+ * silhouette so a sample that lands just outside the edge finds subject colour
+ * instead of background. The alpha channel is the soft matte.
+ */
+export function buildTexture(image, alpha, width, height, options = {}) {
+  const size = width * height;
+  const clean = decontaminate(image, alpha, width, height, options);
+
+  // Subject colour, weighted by the matte, then normalised: this both fills the
+  // outside of the silhouette and smooths the colour across the rim.
+  const weighted = new Float32Array(size * 3);
+  const weight = new Float32Array(size);
+  for (let i = 0; i < size; i += 1) {
+    const w = alpha[i];
+    weight[i] = w;
+    weighted[i * 3] = clean[i * 3] * w;
+    weighted[i * 3 + 1] = clean[i * 3 + 1] * w;
+    weighted[i * 3 + 2] = clean[i * 3 + 2] * w;
+  }
+  const radius = options.bleed === undefined ? 4 : options.bleed;
+  const weightBlur = blurChannel(weight, width, height, radius);
+  const bleed = [
+    blurChannel(weighted, width, height, radius, 3, 0),
+    blurChannel(weighted, width, height, radius, 3, 1),
+    blurChannel(weighted, width, height, radius, 3, 2)
+  ];
+
+  const data = new Uint8ClampedArray(size * 4);
+  for (let i = 0, p = 0; i < size; i += 1, p += 4) {
+    const a = alpha[i];
+    const w = weightBlur[i];
+    for (let channel = 0; channel < 3; channel += 1) {
+      const inside = clean[i * 3 + channel];
+      const outside = w > 0.02 ? bleed[channel][i] / w : inside;
+      data[p + channel] = a >= 0.5 ? inside : outside;
+    }
+    data[p + 3] = Math.round(a * 255);
+  }
+  return { width, height, data };
 }
 
 /* -------------------------------------------------------------- heightfield */
@@ -381,7 +637,7 @@ export function buildHeightField({ mask, lum, width, height, bbox, options = {} 
  * along the silhouette. Vertices sit on the pixel corners so the wall can share
  * them with the surfaces.
  */
-export function buildMesh({ mask, heights, image, width, height, bbox, options = {} }) {
+export function buildMesh({ mask, heights, image, alpha, width, height, bbox, options = {} }) {
   const crop = options.crop || null;
   const backRatio = options.backRatio === undefined ? 0.45 : options.backRatio;
   const backLimit = options.backLimit === undefined ? Infinity : options.backLimit;
@@ -403,6 +659,8 @@ export function buildMesh({ mask, heights, image, width, height, bbox, options =
   const cornerInside = new Uint8Array(cornerCount);
   const heightSum = new Float32Array(cornerCount);
   const heightCount = new Uint8Array(cornerCount);
+  const alphaSum = new Float32Array(cornerCount);
+  const alphaCount = new Uint8Array(cornerCount);
   const colourSum = new Float32Array(cornerCount * 3);
   const data = image ? image.data : null;
 
@@ -420,6 +678,10 @@ export function buildMesh({ mask, heights, image, width, height, bbox, options =
           cornerInside[corner] = 1;
           heightSum[corner] += h;
           heightCount[corner] += 1;
+          if (alpha) {
+            alphaSum[corner] += alpha[y * width + x];
+            alphaCount[corner] += 1;
+          }
           colourSum[corner * 3] += r;
           colourSum[corner * 3 + 1] += g;
           colourSum[corner * 3 + 2] += b;
@@ -428,9 +690,22 @@ export function buildMesh({ mask, heights, image, width, height, bbox, options =
     }
   }
 
+  const cornerAlpha = new Float32Array(cornerCount);
+  for (let corner = 0; corner < cornerCount; corner += 1) {
+    cornerAlpha[corner] = alphaCount[corner] ? alphaSum[corner] / alphaCount[corner] : (cornerInside[corner] ? 1 : 0);
+  }
+  const cornerAlphaAt = alpha
+    ? (x, y) => {
+      const cx = Math.max(0, Math.min(width, x));
+      const cy = Math.max(0, Math.min(height, y));
+      return cornerAlpha[cy * (width + 1) + cx];
+    }
+    : null;
+
   const cornerVertex = new Int32Array(cornerCount).fill(-1);
   const positions = [];
   const colors = [];
+  const uvs = [];
   let vertexCount = 0;
 
   for (let y = 0; y <= height; y += 1) {
@@ -442,8 +717,27 @@ export function buildMesh({ mask, heights, image, width, height, bbox, options =
       const r = colourSum[corner * 3] / count / 255;
       const g = colourSum[corner * 3 + 1] / count / 255;
       const b = colourSum[corner * 3 + 2] / count / 255;
-      const px = (x - centreX) * unit;
-      const py = -(y - centreY) * unit;
+      let px = (x - centreX) * unit;
+      let py = -(y - centreY) * unit;
+      // Sub-pixel rim: a grid mesh would otherwise trace the pixel boundary and
+      // leave a stair step on the outline. The matte says where the edge really
+      // is between the pixels, so each vertex on the silhouette moves onto that
+      // 0.5 contour. The topology does not change, so the shell stays closed.
+      if (alpha && cornerAlphaAt) {
+        const edge = (x > 0 && !inside(x - 1, y)) || (x < width && !inside(x, y)) ||
+          (y > 0 && !inside(x, y - 1)) || (y < height && !inside(x, y));
+        const here = cornerAlphaAt(x, y);
+        if (edge && here < 0.999) {
+          const gx = (cornerAlphaAt(x + 1, y) - cornerAlphaAt(x - 1, y)) / 2;
+          const gy = (cornerAlphaAt(x, y + 1) - cornerAlphaAt(x, y - 1)) / 2;
+          const magnitude = Math.hypot(gx, gy);
+          if (magnitude > 1e-4) {
+            const step = Math.max(-0.9, Math.min(0.9, (0.5 - here) / magnitude));
+            px += (step * gx / magnitude) * unit;
+            py -= (step * gy / magnitude) * unit;
+          }
+        }
+      }
       // Thin the shell towards the silhouette so the rim is an edge, not a
       // wall of stair steps.
       const taper = 0.32 + 0.68 * Math.min(1, count / 4);
@@ -451,11 +745,19 @@ export function buildMesh({ mask, heights, image, width, height, bbox, options =
       const front = h + halfThickness;
       const back = -(Math.min(h * backRatio, backLimit)) - halfThickness;
 
+      // Texture coordinates straight from the photo: the mesh grid is a grid of
+      // the same image, so a vertex sits on one point of the picture. v runs
+      // down from the top row, which is where a texture's first row is.
+      const u = x / width;
+      const v = y / height;
+
       cornerVertex[corner] = vertexCount;
       positions.push(px, py, front);
       colors.push(Math.min(1, r * brightness), Math.min(1, g * brightness), Math.min(1, b * brightness));
+      uvs.push(u, v);
       positions.push(px, py, back);
       colors.push(Math.min(1, r * brightness), Math.min(1, g * brightness), Math.min(1, b * brightness));
+      uvs.push(u, v);
       vertexCount += 2;
     }
   }
@@ -511,6 +813,8 @@ export function buildMesh({ mask, heights, image, width, height, bbox, options =
     positions: positionArray,
     normals,
     colors: new Float32Array(colors),
+    uvs: new Float32Array(uvs),
+    texture: options.texture || null,
     indices: indexArray,
     stats: {
       vertices: vertexCount,
@@ -650,6 +954,8 @@ export function transformMesh(mesh, { rotate = [0, 0, 0], scale = 1, translate =
     positions,
     normals: normals || computeNormals(positions, mesh.indices),
     colors: mesh.colors,
+    uvs: mesh.uvs || null,
+    texture: mesh.texture || null,
     indices: mesh.indices,
     stats: mesh.stats
   };
@@ -680,17 +986,11 @@ export function cropFromTrim(bbox, trim = {}) {
 
 
 /**
- * Turn a model alpha matte into a clean mask: threshold, keep the largest blob,
- * fill the holes, smooth once.
+ * Turn a model alpha matte into a clean mask. The soft matte does the real
+ * work; this is the binary shape the geometry needs.
  */
 export function maskFromAlpha(alpha, width, height, options = {}) {
-  const threshold = options.threshold === undefined ? 0.5 : options.threshold;
-  const mask = new Uint8Array(width * height);
-  for (let i = 0; i < mask.length; i += 1) mask[i] = alpha[i] >= threshold ? 1 : 0;
-  keepLargestComponent(mask, width, height);
-  fillHoles(mask, width, height);
-  if (options.smooth !== false) smoothMask(mask, width, height, 1);
-  return mask;
+  return cleanMatte(alpha, width, height, options).mask;
 }
 
 function fillHoles(mask, width, height) {
@@ -732,7 +1032,7 @@ function fillHoles(mask, width, height) {
  * Height field from a real depth map: the model's relative depth, stretched
  * across the subject, tapered to zero at the silhouette so the rim closes.
  */
-export function heightFieldFromDepth({ mask, depth, width, height, bbox, options = {} }) {
+export function heightFieldFromDepth({ mask, depth, alpha, width, height, bbox, options = {} }) {
   const values = [];
   for (let i = 0; i < depth.length; i += 1) {
     if (mask[i]) values.push(depth[i]);
@@ -757,28 +1057,54 @@ export function heightFieldFromDepth({ mask, depth, width, height, bbox, options
     const shoulder = smoothStep(0, 0.22, normalized);
     const raw = (depth[i] - low) / range;
     const shaped = Math.pow(Math.max(0, Math.min(1, raw)), 1.0);
+    // The matte's own soft rim: where the subject is only partly covering a
+    // pixel, the surface has to come down with it, so the shell ends exactly
+    // where the photo says the subject ends. Without this the edge is a cliff
+    // that stands proud of the picture and reads as a halo.
+    const rim = alpha ? smoothStep(0.5, 0.82, alpha[i]) : 1;
     // The model depth sets the shape; the photo's shading adds fine relief.
-    heights[i] = Math.max(0, depthScale * (0.25 + 0.75 * shaped) * shoulder * (1 + detail * 0.15));
+    heights[i] = Math.max(0, depthScale * (0.25 + 0.75 * shaped) * shoulder * rim * (1 + detail * 0.15));
   }
   const smoothed = boxBlur(heights, width, height, 1);
   for (let i = 0; i < heights.length; i += 1) heights[i] = mask[i] ? smoothed[i] : 0;
   return heights;
 }
 
-/** Full pipeline when the models are available: mask and depth in, mesh out. */
+/**
+ * Full pipeline when the models are available: mask and depth in, mesh out.
+ *
+ * The texture keeps the photo at its working resolution; the mesh is built on a
+ * smaller grid so the triangle count stays sane on a phone. The texture
+ * coordinates are the same either way, because they are the vertex's place in
+ * the picture, not in the grid.
+ */
 export function reconstructFromMaps({ image, alpha, depth, options = {} }) {
   const width = image.width;
   const height = image.height;
-  const mask = maskFromAlpha(alpha, width, height, { threshold: options.alphaThreshold, smooth: options.smoothMask });
+  const matte = cleanMatte(alpha, width, height, { threshold: options.alphaThreshold, minIsland: options.minIsland });
+  const soft = matte.alpha;
+  const texture = buildTexture(image, soft, width, height);
+  const painted = { width, height, data: texture.data };
 
-  let x0 = width;
-  let y0 = height;
+  // Geometry grid: the same picture, smaller. A 1024 px photo gives a 1024 px
+  // texture and a 640 cell mesh.
+  const gridSize = options.gridSize === undefined ? Math.max(width, height) : options.gridSize;
+  const gridImage = Math.max(width, height) > gridSize ? resizeImage(painted, gridSize) : painted;
+  const gw = gridImage.width;
+  const gh = gridImage.height;
+  const gridAlpha = gw === width && gh === height ? soft : downsampleMap(soft, width, height, gw, gh);
+  const gridDepth = gw === width && gh === height ? depth : downsampleMap(depth, width, height, gw, gh);
+  const mask = new Uint8Array(gw * gh);
+  for (let i = 0; i < mask.length; i += 1) mask[i] = gridAlpha[i] >= 0.5 ? 1 : 0;
+
+  let x0 = gw;
+  let y0 = gh;
   let x1 = -1;
   let y1 = -1;
   let coverage = 0;
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      if (!mask[y * width + x]) continue;
+  for (let y = 0; y < gh; y += 1) {
+    for (let x = 0; x < gw; x += 1) {
+      if (!mask[y * gw + x]) continue;
       coverage += 1;
       if (x < x0) x0 = x;
       if (x > x1) x1 = x;
@@ -786,10 +1112,20 @@ export function reconstructFromMaps({ image, alpha, depth, options = {} }) {
       if (y > y1) y1 = y;
     }
   }
-  if (x1 < 0) return { image, mask, maskInfo: { mask, width, height, bbox: null, coverage: 0 }, heights: null, mesh: null, stats: null };
+  const maskInfo = {
+    mask,
+    alpha: gridAlpha,
+    width: gw,
+    height: gh,
+    texture: { width, height },
+    bbox: x1 >= 0 ? { x0, y0, x1, y1, width: x1 - x0 + 1, height: y1 - y0 + 1 } : null,
+    coverage: coverage / (gw * gh),
+    cleanup: matte.stats
+  };
+  if (x1 < 0) return { image, mask, maskInfo, heights: null, mesh: null, stats: null, texture };
 
-  const bbox = { x0, y0, x1, y1, width: x1 - x0 + 1, height: y1 - y0 + 1 };
-  const heights = heightFieldFromDepth({ mask, depth, width, height, bbox, options });
+  const bbox = maskInfo.bbox;
+  const heights = heightFieldFromDepth({ mask, depth: gridDepth, alpha: gridAlpha, width: gw, height: gh, bbox, options });
 
   const cutFront = options.cutFront === undefined ? 1 : options.cutFront;
   if (cutFront < 1) {
@@ -805,14 +1141,14 @@ export function reconstructFromMaps({ image, alpha, depth, options = {} }) {
   const mesh = buildMesh({
     mask,
     heights,
-    image,
-    width,
-    height,
+    image: gridImage,
+    alpha: gridAlpha,
+    width: gw,
+    height: gh,
     bbox,
-    options: { ...options, crop, backLimit: 1e9 * cutBack }
+    options: { ...options, crop, backLimit: 1e9 * cutBack, texture }
   });
-  const maskInfo = { mask, width, height, bbox, coverage: coverage / (width * height) };
-  return { image, mask, maskInfo, heights, mesh, stats: meshStats(mesh) };
+  return { image, mask, maskInfo, heights, mesh, stats: meshStats(mesh), texture };
 }
 
 /** The whole pipeline: photo in, mesh and statistics out. */
@@ -820,17 +1156,24 @@ export function reconstruct(source, options = {}) {
   const image = resizeImage(source, options.maxSize || 220);
   const maskInfo = segment(image, options);
   if (!maskInfo.bbox) {
-    return { image, mask: maskInfo.mask, maskInfo, heights: null, mesh: null, stats: null };
+    return { image, mask: maskInfo.mask, maskInfo, heights: null, mesh: null, stats: null, texture: null };
   }
+  // The built-in segmentation gives a hard mask. Feathering it into a soft
+  // matte gives the rim the same treatment the model matte gets: a ramp instead
+  // of a step, and a texture that does not carry the background.
+  const matte = cleanMatte(Float32Array.from(maskInfo.mask), image.width, image.height, {});
+  const soft = matte.alpha;
+  const mask = matte.mask;
   const lum = luminance(image);
   const heights = buildHeightField({
-    mask: maskInfo.mask,
+    mask,
     lum,
     width: image.width,
     height: image.height,
     bbox: maskInfo.bbox,
     options
   });
+  for (let i = 0; i < heights.length; i += 1) heights[i] *= smoothStep(0.5, 0.82, soft[i]);
 
   let maxHeight = 0;
   for (let i = 0; i < heights.length; i += 1) if (heights[i] > maxHeight) maxHeight = heights[i];
@@ -844,15 +1187,18 @@ export function reconstruct(source, options = {}) {
   const backRatio = options.backRatio === undefined ? 0.45 : options.backRatio;
   const cutBack = options.cutBack === undefined ? 1 : options.cutBack;
   const crop = options.crop || cropFromTrim(maskInfo.bbox, options.trim);
+  const texture = buildTexture(image, soft, image.width, image.height);
 
   const mesh = buildMesh({
-    mask: maskInfo.mask,
+    mask,
     heights,
-    image,
+    image: { width: image.width, height: image.height, data: texture.data },
+    alpha: soft,
     width: image.width,
     height: image.height,
     bbox: maskInfo.bbox,
-    options: { ...options, crop, backLimit: maxHeight * backRatio * cutBack }
+    options: { ...options, crop, backLimit: maxHeight * backRatio * cutBack, texture }
   });
-  return { image, mask: maskInfo.mask, maskInfo, heights, mesh, stats: meshStats(mesh), maxHeight, crop };
+  const info = { ...maskInfo, mask, alpha: soft, cleanup: matte.stats };
+  return { image, mask, maskInfo: info, heights, mesh, stats: meshStats(mesh), maxHeight, crop, texture };
 }

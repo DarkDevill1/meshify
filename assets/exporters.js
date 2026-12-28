@@ -36,16 +36,19 @@ const round = (value) => {
 
 /**
  * Wavefront OBJ with per-vertex colour, the widely supported `v x y z r g b`
- * extension that MeshLab, Blender and most slicers read.
+ * extension that MeshLab, Blender and most slicers read, plus the photo's
+ * texture coordinates so a tool that does load a texture lines it up.
  */
 export function toOBJ(mesh, options = {}) {
   const name = options.name || 'meshify';
   const positions = mesh.positions;
   const colors = mesh.colors;
+  const uvs = mesh.uvs;
   const indices = mesh.indices;
   const lines = [];
   lines.push('# ' + name + ' - built with meshify, units: millimetres');
   lines.push('# ' + positions.length / 3 + ' vertices, ' + indices.length / 3 + ' triangles');
+  if (uvs) lines.push('# vt are texture coordinates into the photo; save the PNG next to this file to use them');
   lines.push('o ' + name.replace(/[^\w.-]+/g, '_'));
 
   for (let i = 0; i < positions.length; i += 3) {
@@ -56,8 +59,18 @@ export function toOBJ(mesh, options = {}) {
     lines.push('v ' + round(positions[i]) + ' ' + round(positions[i + 1]) + ' ' + round(positions[i + 2]) + colour);
   }
 
+  if (uvs) {
+    for (let i = 0; i < uvs.length; i += 2) {
+      // OBJ counts v up from the bottom, the texture counts it down from the top.
+      lines.push('vt ' + round(uvs[i]) + ' ' + round(1 - uvs[i + 1]));
+    }
+  }
+
   for (let i = 0; i < indices.length; i += 3) {
-    lines.push('f ' + (indices[i] + 1) + ' ' + (indices[i + 1] + 1) + ' ' + (indices[i + 2] + 1));
+    const a = indices[i] + 1;
+    const b = indices[i + 1] + 1;
+    const c = indices[i + 2] + 1;
+    lines.push(uvs ? 'f ' + a + '/' + a + ' ' + b + '/' + b + ' ' + c + '/' + c : 'f ' + a + ' ' + b + ' ' + c);
   }
   lines.push('');
   return lines.join('\n');
@@ -95,16 +108,21 @@ export function toSTL(mesh, options = {}) {
 }
 
 /**
- * GLB: one mesh, one primitive, positions, normals, vertex colours and 32 bit
- * indices. Vertex colours mean the model keeps the colours of the photo without
- * needing a texture file next to it.
+ * GLB: one mesh, one primitive, positions, normals, texture coordinates, 32 bit
+ * indices and, when the caller supplies it, the photo itself embedded as the
+ * base colour texture. A textured GLB is one file that opens with its colours
+ * in Blender, Windows 3D Viewer or any glTF viewer; without a texture the
+ * colours ride along as vertex colours instead.
  */
 export function toGLB(mesh, options = {}) {
   const positions = mesh.positions;
   const normals = mesh.normals;
   const colors = mesh.colors;
+  const uvs = mesh.uvs && mesh.uvs.length === (positions.length / 3) * 2 ? mesh.uvs : null;
   const indices = mesh.indices;
   const vertexCount = positions.length / 3;
+  const texturePng = options.texturePng || null;
+  const textured = Boolean(texturePng && uvs);
 
   const min = [Infinity, Infinity, Infinity];
   const max = [-Infinity, -Infinity, -Infinity];
@@ -118,29 +136,47 @@ export function toGLB(mesh, options = {}) {
 
   const positionBytes = positions.byteLength;
   const normalBytes = normals ? normals.byteLength : 0;
-  const colourBytes = colors ? colors.byteLength : 0;
+  // With a texture the colour comes from the image; carrying vertex colours too
+  // would multiply the two and darken the model.
+  const colourBytes = colors && !textured ? colors.byteLength : 0;
+  const uvBytes = uvs ? uvs.byteLength : 0;
   const indexBytes = indices.byteLength;
+  const imageBytes = textured ? texturePng.byteLength : 0;
 
-  const binLength = positionBytes + normalBytes + colourBytes + indexBytes;
-  const bin = new Uint8Array(binLength);
+  const binLength = positionBytes + normalBytes + colourBytes + uvBytes + indexBytes + imageBytes;
+  const binPadded = (binLength + 3) & ~3;
+  const bin = new Uint8Array(binPadded);
   let cursor = 0;
   bin.set(new Uint8Array(positions.buffer, positions.byteOffset, positionBytes), cursor);
   const positionView = { offset: cursor, length: positionBytes };
   cursor += positionBytes;
   let normalView = null;
-  if (normals) {
+  if (normalBytes) {
     bin.set(new Uint8Array(normals.buffer, normals.byteOffset, normalBytes), cursor);
     normalView = { offset: cursor, length: normalBytes };
     cursor += normalBytes;
   }
   let colourView = null;
-  if (colors) {
+  if (colourBytes) {
     bin.set(new Uint8Array(colors.buffer, colors.byteOffset, colourBytes), cursor);
     colourView = { offset: cursor, length: colourBytes };
     cursor += colourBytes;
   }
+  let uvView = null;
+  if (uvBytes) {
+    bin.set(new Uint8Array(uvs.buffer, uvs.byteOffset, uvBytes), cursor);
+    uvView = { offset: cursor, length: uvBytes };
+    cursor += uvBytes;
+  }
   bin.set(new Uint8Array(indices.buffer, indices.byteOffset, indexBytes), cursor);
   const indexView = { offset: cursor, length: indexBytes };
+  cursor += indexBytes;
+  let imageView = null;
+  if (imageBytes) {
+    bin.set(texturePng, cursor);
+    imageView = { offset: cursor, length: imageBytes };
+    cursor += imageBytes;
+  }
 
   const bufferViews = [
     { buffer: 0, byteOffset: positionView.offset, byteLength: positionView.length, target: 34962 }
@@ -167,26 +203,44 @@ export function toGLB(mesh, options = {}) {
     attributes.COLOR_0 = accessors.length;
     accessors.push({ bufferView: bufferViews.length - 1, componentType: 5126, count: vertexCount, type: 'VEC3' });
   }
+  if (uvView) {
+    bufferViews.push({ buffer: 0, byteOffset: uvView.offset, byteLength: uvView.length, target: 34962 });
+    attributes.TEXCOORD_0 = accessors.length;
+    accessors.push({ bufferView: bufferViews.length - 1, componentType: 5126, count: vertexCount, type: 'VEC2' });
+  }
   bufferViews.push({ buffer: 0, byteOffset: indexView.offset, byteLength: indexView.length, target: 34963 });
   const indexAccessor = accessors.length;
   accessors.push({ bufferView: bufferViews.length - 1, componentType: 5125, count: indices.length, type: 'SCALAR' });
 
+  const primitive = { attributes, indices: indexAccessor, mode: 4 };
   const gltf = {
     asset: { version: '2.0', generator: 'meshify ' + VERSION },
     scene: 0,
     scenes: [{ nodes: [0] }],
     nodes: [{ mesh: 0, name: options.name || 'meshify' }],
-    meshes: [{ name: options.name || 'meshify', primitives: [{ attributes, indices: indexAccessor, mode: 4 }] }],
+    meshes: [{ name: options.name || 'meshify', primitives: [primitive] }],
     accessors,
     bufferViews,
-    buffers: [{ byteLength: binLength }]
+    buffers: [{ byteLength: binPadded }]
   };
+
+  if (textured) {
+    bufferViews.push({ buffer: 0, byteOffset: imageView.offset, byteLength: imageView.length });
+    gltf.images = [{ bufferView: bufferViews.length - 1, mimeType: 'image/png', name: 'photo' }];
+    gltf.samplers = [{ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 }];
+    gltf.textures = [{ sampler: 0, source: 0 }];
+    gltf.materials = [{
+      name: 'photo',
+      pbrMetallicRoughness: { baseColorTexture: { index: 0 }, metallicFactor: 0, roughnessFactor: 0.62 },
+      doubleSided: false
+    }];
+    primitive.material = 0;
+  }
 
   let json = JSON.stringify(gltf);
   while (json.length % 4 !== 0) json += ' ';
   const jsonBytes = new TextEncoder().encode(json);
 
-  const binPadded = (binLength + 3) & ~3;
   const total = 12 + 8 + jsonBytes.length + 8 + binPadded;
   const out = new ArrayBuffer(total);
   const view = new DataView(out);

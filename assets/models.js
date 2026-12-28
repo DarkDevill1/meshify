@@ -6,7 +6,7 @@
  * browser; the sizes below are the real download sizes.
  */
 
-import * as ort from '../vendor/ort/ort.wasm.min.mjs?v=1.3.0';
+import * as ort from '../vendor/ort/ort.wasm.min.mjs?v=1.4.0';
 
 export const VERSION = '1.0.0';
 
@@ -19,7 +19,7 @@ export const MODELS = {
     id: 'rmbg-1.4',
     label: 'BRIA RMBG-1.4',
     purpose: 'subject mask',
-    url: 'models/rmbg-1.4-quantized.onnx?v=1.3.0',
+    url: 'models/rmbg-1.4-quantized.onnx?v=1.4.0',
     bytes: 44403226,
     licence: 'BRIA RMBG 1.4 licence, free for non-commercial use',
     inputSize: 1024,
@@ -32,7 +32,7 @@ export const MODELS = {
     id: 'depth-anything-v2-base',
     label: 'Depth Anything V2 Base',
     purpose: 'monocular depth',
-    url: 'models/depth-anything-v2-base-q4f16.onnx?v=1.3.0',
+    url: 'models/depth-anything-v2-base-q4f16.onnx?v=1.4.0',
     bytes: 72484282,
     licence: 'Apache-2.0',
     inputSize: 518,
@@ -44,7 +44,7 @@ export const MODELS = {
     id: 'depth-anything-v2-small',
     label: 'Depth Anything V2 Small',
     purpose: 'monocular depth',
-    url: 'models/depth-anything-v2-small.onnx?v=1.3.0',
+    url: 'models/depth-anything-v2-small.onnx?v=1.4.0',
     bytes: 27258801,
     licence: 'Apache-2.0',
     inputSize: 518,

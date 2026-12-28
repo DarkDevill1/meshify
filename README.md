@@ -6,9 +6,9 @@ Drop a photo on the page. Two models run in the tab: one cuts the subject out of
 
 **Open it: [darkdevill1.github.io/meshify](https://darkdevill1.github.io/meshify/)**
 
-![meshify reconstructing a real photo of an apple in the browser: 88,848 triangles, closed mesh, 100 mm](screenshot.png)
+![meshify reconstructing a real photo of an apple in the browser: the photo projected on as a texture, 187,356 triangles, closed mesh, 100 mm](screenshot.png)
 
-*The screenshot is a real photo of an apple from Wikimedia Commons (CC BY-SA), reconstructed in the tab by the two models.*
+*The screenshot is a real photo of an apple from Wikimedia Commons (CC BY-SA), reconstructed in the tab by the two models and painted with the photo itself.*
 
 ## What runs on your device
 
@@ -28,10 +28,10 @@ There is also a **built-in method** with no download at all: a background flood 
 
 ## How the mesh is built
 
-- **Mask.** The alpha matte is thresholded, the largest blob is kept, holes are filled and the edge is smoothed once.
-- **Depth.** The depth map is normalised across the subject with a 2nd and 98th percentile, so one bright pixel cannot flatten the shape, and it is tapered to zero at the silhouette so the rim closes instead of tearing.
+- **Matte.** The model's alpha matte is cleaned, not just thresholded: an opening pass drops speckle and one pixel spurs, connected components smaller than 2% of the subject are removed as islands, a closing pass fills pinholes, and the rim is feathered so the edge is a ramp instead of a step. The matte stays soft, and the geometry and the texture both read from it.
+- **Depth.** The depth map is normalised across the subject with a 2nd and 98th percentile, so one bright pixel cannot flatten the shape. The height is multiplied by the soft matte, so the surface comes down to zero exactly where the photo says the subject ends: the rim closes instead of tearing, and no part of the shell stands outside the silhouette.
 - **Shell.** Vertices sit on the pixel corners, so the front surface, the mirrored back surface and the rim share them. Every edge belongs to exactly two triangles, and the app checks that and reports it.
-- **Colour.** Per-vertex colour from the photo, converted from sRGB to linear so the renderer shows the colours of the photo rather than a washed-out tint.
+- **Texture.** The photo is the texture. Every vertex carries the texture coordinate of the pixel it came from, so the picture is projected onto the shell instead of being flattened into vertex colours. The background is taken back out of the edge before it is painted: the colour a camera records at the rim is a mix of subject and background, and that mix is what leaves a pale halo around a cutout, so it is un-mixed against a background estimate taken from the surrounding pixels. Outside the silhouette the subject's own colour is pushed outwards, so a sample that lands just past the edge still finds subject colour. The result is a 1024 px texture on a 640 cell mesh, and the GLB carries the PNG inside itself.
 
 ## The editor
 
@@ -57,8 +57,8 @@ Completing the sides a photo never showed needs a model that has learned what ob
 ## Tests
 
 ```bash
-npm test                      # 42 checks on the engine, node:test, no dependencies
-node scripts/verify-ui.mjs    # 22 checks driving the real page in headless Chrome
+npm test                      # 54 checks on the engine, node:test, no dependencies
+node scripts/verify-ui.mjs    # 27 checks driving the real page in headless Chrome
 ```
 
 The engine tests build their own photos pixel by pixel and assert the geometry, not just that it runs: the mask covers the circle it should, a hole inside the subject is filled, the height field peaks in the middle and is zero at the edge, the shell is watertight, every vertex has a unit normal, cutting keeps it closed, and the exporters round-trip (a GLB exported by the project is parsed back and compared vertex by vertex).
@@ -73,7 +73,7 @@ node samples/make-samples.mjs   # regenerate the sample photos
 
 The version lives in one place, `package.json`. `npm run version` writes it to `assets/version.js` and appends `?v=<version>` to the page's script and stylesheet, to every module import and to the model URLs, so a browser cannot mix a cached bundle with a new page.
 
-The badge in the header reads `v1.2.0 · models` and tells you two things at once: which build you are on, and whether the ONNX models are the ones running. It reads `loading models` while they download and `built-in` when the no-download method is in use. The same version is in the footer.
+The badge in the header reads `v1.4.0 · models` and tells you two things at once: which build you are on, and whether the ONNX models are the ones running. It reads `loading models` while they download and `built-in` when the no-download method is in use. The same version is in the footer.
 
 ## How it is put together
 
@@ -97,12 +97,13 @@ test/                  engine tests and their fixtures
 - One photo, one viewpoint. The back and the hidden sides are plausible, not measured.
 - Depth Anything is a relative depth model: it gets the relief of the subject right, not its true millimetres, and the back is still a mirrored shell.
 - RMBG-1.4 is trained on objects and people with a clear subject. A photo where the subject fills the whole frame comes back as "the whole frame": the app tells you when the mask kept more than 80% of the picture.
-- The silhouette is as accurate as the working resolution (120 to 320 px across), which is why the rim can show a fine serration on hard-edged subjects. Raise the resolution for a smoother edge and more triangles.
+- The silhouette is only as accurate as the mesh grid (up to 640 cells across). Vertices on the outline are snapped onto the matte's 0.5 contour, which smooths the stair step a pixel grid would leave, but a very hard edge still shows fine serration if you zoom right in. Raise the resolution for a smoother edge and more triangles.
+- The texture is a projection of one photo, so it stretches where the depth is invented: the sides the camera never saw carry the colours of the silhouette, smeared, not the real surface.
 - Inference is on the CPU: about 13 s for a photo on a laptop, slower on a phone. The panel stays usable while it runs, and the built-in method covers the case where the models cannot load.
 - RMBG-1.4's licence is non-commercial. If this is used commercially, swap in a model you have licensed, or use the built-in method.
-- Busy or gradient backgrounds confuse the flood fill; one object on a plain background works best.
+- Busy or gradient backgrounds confuse the built-in flood fill; the models handle them, but one clear subject still works best.
 - The whole photo is processed in the tab, so a very large image is downscaled to the resolution you choose.
-- Colours are per-vertex, not a texture: good enough for a print, not for a game asset.
+- OBJ keeps per-vertex colour as well as the texture coordinates, because an OBJ cannot carry its texture inside itself; GLB does, so use GLB when the colours matter.
 - Cutting a reconstruction clamps the surface at a plane; cutting an imported mesh clips it and caps the hole. Both keep the mesh closed, and the stats tell you when they did not.
 
 ## Third party

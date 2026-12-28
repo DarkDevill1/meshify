@@ -97,6 +97,7 @@ async function main() {
   check('the mesh is closed', Boolean(toy) && toy.watertight === true && toy.openEdges === 0, toy && { watertight: toy.watertight, open: toy.openEdges });
   check('the subject is separated from the background', Boolean(toy) && toy.coverage > 0.05 && toy.coverage < 0.9, toy && toy.coverage);
   check('the mesh has real thickness', Boolean(toy) && toy.size.z > 2, toy && toy.size);
+  check('the mesh is painted with a texture from the photo', Boolean(toy) && toy.textured === true && /x/.test(String(toy.textureSize)), toy && { textured: toy.textured, textureSize: toy.textureSize });
 
   const hud = await session.evaluate('document.getElementById("hud-stats").textContent');
   check('the heads up display reports the mesh', /triangles/.test(hud) && /closed mesh/.test(hud), hud);
@@ -163,6 +164,34 @@ async function main() {
   const glb = await session.evaluate('window.meshify.exportBytes("glb")');
   check('GLB export starts with the glTF magic', Boolean(glb) && glb.magic === '67 6c 54 46', glb && { length: glb.length, magic: glb.magic });
 
+  const textured = await session.evaluate(`(() => {
+    const out = window.meshify.exportBytes('glb');
+    const bytes = new Uint8Array(out.data);
+    const view = new DataView(bytes.buffer);
+    const jsonLength = view.getUint32(12, true);
+    const json = JSON.parse(new TextDecoder().decode(bytes.slice(20, 20 + jsonLength)));
+    const primitive = json.meshes[0].primitives[0];
+    return {
+      images: (json.images || []).length,
+      mime: json.images && json.images[0] ? json.images[0].mimeType : null,
+      material: Boolean(json.materials && json.materials[0] && json.materials[0].pbrMetallicRoughness.baseColorTexture),
+      texcoord: primitive.attributes.TEXCOORD_0 !== undefined,
+      vertexColour: primitive.attributes.COLOR_0 !== undefined
+    };
+  })()`);
+  check('the GLB carries the photo as an embedded PNG', Boolean(textured) && textured.images === 1 && textured.mime === 'image/png' && textured.material, textured);
+  check('the GLB has texture coordinates and no doubled colour', Boolean(textured) && textured.texcoord === true && textured.vertexColour === false, textured);
+
+  const surface = await session.evaluate(`(() => {
+    const out = window.meshify.exportBytes('obj');
+    const lines = out.data.split(String.fromCharCode(10));
+    return {
+      vt: lines.filter((line) => line.startsWith('vt ')).length,
+      face: (lines.find((line) => line.startsWith('f ')) || '')
+    };
+  })()`);
+  check('the OBJ writes texture coordinates and faces that use them', Boolean(surface) && surface.vt > 100 && /^f \d+\/\d+/.test(surface.face), surface);
+
   const roundTrip = await session.evaluate(`(async () => {
     const out = window.meshify.exportBytes('glb');
     window.meshify.loadMeshBytes(new Uint8Array(out.data), 'roundtrip.glb');
@@ -191,6 +220,7 @@ async function main() {
   check('the apple sample becomes a closed mesh', Boolean(apple) && apple.watertight === true && apple.triangles > 500, apple && { triangles: apple.triangles, watertight: apple.watertight });
   const mug = await loadSample(session, 'mug');
   check('the mug sample becomes a closed mesh', Boolean(mug) && mug.watertight === true, mug && { triangles: mug.triangles, watertight: mug.watertight });
+  check('the matte cleanup reports what it dropped', Boolean(apple) && Boolean(apple.cleanup), apple && apple.cleanup);
 
   if (screenshotPath) {
     await session.evaluate(`window.meshify.loadSample(${JSON.stringify(screenshotSample)})`);

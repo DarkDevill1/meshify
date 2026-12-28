@@ -94,3 +94,54 @@ export function makeMugImage(size = 140) {
   fillCircle(image, 92, 70, 12, [238, 238, 238]);
   return image;
 }
+
+/**
+ * A red disc on a white background with a one pixel rim that is a 50/50 mix of
+ * the two, which is what a real photo does where the subject meets the
+ * background. Used to check that the background is taken back out of the rim.
+ */
+export function makeMixedRimImage(size = 64, radius = 20) {
+  const image = makeImage(size, size, [250, 250, 250]);
+  const cx = size / 2 - 0.5;
+  const cy = size / 2 - 0.5;
+  const subject = [214, 74, 58];
+  const background = [250, 250, 250];
+  const alpha = new Float32Array(size * size);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const d = Math.hypot(x - cx, y - cy);
+      let a = 0;
+      if (d <= radius - 1) a = 1;
+      else if (d <= radius) a = 0.5;
+      alpha[y * size + x] = a;
+      const p = (y * size + x) * 4;
+      for (let channel = 0; channel < 3; channel += 1) {
+        image.data[p + channel] = Math.round(a * subject[channel] + (1 - a) * background[channel]);
+      }
+    }
+  }
+  return { image, alpha, radius };
+}
+
+/** A matte with speckle in the background and a small island next to the disc. */
+export function makeSpeckledMatte(size = 64, radius = 18) {
+  const alpha = new Float32Array(size * size);
+  const cx = size / 2 - 0.5;
+  const cy = size / 2 - 0.5;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      alpha[y * size + x] = Math.hypot(x - cx, y - cy) <= radius ? 1 : 0;
+    }
+  }
+  // Speckle: single pixels scattered over the background.
+  for (let i = 0; i < 40; i += 1) {
+    const x = (i * 17 + 5) % size;
+    const y = (i * 29 + 11) % size;
+    if (Math.hypot(x - cx, y - cy) > radius + 3) alpha[y * size + x] = 1;
+  }
+  // An island, small enough to be debris.
+  for (let y = 2; y <= 4; y += 1) {
+    for (let x = 2; x <= 4; x += 1) alpha[y * size + x] = 1;
+  }
+  return alpha;
+}

@@ -1,7 +1,7 @@
 {
   "name": "meshify",
-  "version": "1.3.0",
-  "description": "A photo becomes a real 3D mesh in the browser: orbit it, scale it, cut it, colour it, and export OBJ, STL or GLB in millimetres. Nothing is uploaded.",
+  "version": "1.4.0",
+  "description": "A photo becomes a textured 3D mesh in the browser: the photo is projected on with real texture coordinates, orbit it, scale it, cut it, and export OBJ, STL or GLB in millimetres. Nothing is uploaded.",
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.mjs",

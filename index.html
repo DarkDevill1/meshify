@@ -6,7 +6,7 @@
 <title>meshify - a photo becomes a real mesh, on your device</title>
 <meta name="description" content="Turn a photo into a closed 3D mesh in the browser: orbit it, scale it, rotate it, cut it, colour it, and export OBJ, STL or GLB in millimetres. Nothing is uploaded.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b1014'/%3E%3Cpath d='M16 5l10 6v10l-10 6-10-6V11z' fill='none' stroke='%23f2a65a' stroke-width='2.2'/%3E%3Cpath d='M16 5v22M6 11l20 10M26 11L6 21' stroke='%23f2a65a' stroke-width='1' opacity='.55'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="assets/styles.css?v=1.3.0">
+<link rel="stylesheet" href="assets/styles.css?v=1.4.0">
 </head>
 <body>
 <header class="top">
@@ -74,7 +74,7 @@
         </select>
       </label>
       <p class="model-status" id="model-status"></p>
-      <p class="note">BRIA RMBG-1.4 makes the subject mask (free for non-commercial use) and Depth Anything V2 Small measures depth (Apache-2.0). The first load downloads 44 MB and 26 MB once and the browser caches them; inference runs in this tab on your device. The built-in method needs no download and always works.</p>
+      <p class="note">BRIA RMBG-1.4 makes the subject mask (free for non-commercial use) and Depth Anything V2 measures depth (Apache-2.0). The first load downloads 44 MB and then 72 MB for Base or 26 MB for Small, once; the browser caches them, and inference runs in this tab on your device. The built-in method needs no download and always works.</p>
     </section>
 
     <section class="group">
@@ -96,7 +96,7 @@
         <input type="range" id="detail" min="0" max="100" step="1" value="35">
       </label>
       <p class="note" id="mesh-note" hidden>You are editing an imported mesh. The reconstruction sliders above apply to photos; use the cut plane and the model controls below.</p>
-      <p class="note">The subject is what the background flood fill cannot reach. Raise the tolerance when the background is uneven, lower it when part of the subject disappears.</p>
+      <p class="note">The resolution sets the photo and the texture; the mesh grid is capped at 640 cells so the triangle count stays sane. The tolerance is for the built-in method only: it is what the background flood fill cannot reach.</p>
     </section>
 
     <section class="group">
@@ -156,7 +156,7 @@
     <section class="group">
       <div class="group-head"><h3>Colour</h3></div>
       <div class="segmented" id="colour-mode">
-        <button data-mode="photo" class="active">Photo colours</button>
+        <button data-mode="photo" class="active">Photo texture</button>
         <button data-mode="solid">Solid</button>
       </div>
       <label class="control inline">
@@ -177,7 +177,7 @@
         <button class="secondary" data-export="glb">GLB</button>
       </div>
       <dl class="stats" id="stats"></dl>
-      <p class="note">Files are written in millimetres with the model sitting on the build plate, so a slicer opens them at the right size. STL carries geometry only; OBJ and GLB keep the colours.</p>
+      <p class="note">Files are written in millimetres with the model sitting on the build plate, so a slicer opens them at the right size. STL carries geometry only. GLB carries the photo inside it as a texture, so the colours travel with the file; OBJ keeps them per vertex.</p>
     </section>
   </aside>
 </main>
@@ -186,6 +186,6 @@
   <p class="footer-line">meshify <span id="footer-version"></span>. One photo is one viewpoint. meshify reconstructs the shape you can see and gives it a closed back, it does not invent the sides the camera never saw. Everything runs in this tab: no upload, no server, no API key.</p>
 </footer>
 
-<script type="module" src="assets/app.js?v=1.3.0"></script>
+<script type="module" src="assets/app.js?v=1.4.0"></script>
 </body>
 </html>
